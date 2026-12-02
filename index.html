@@ -27,6 +27,11 @@ body{background:#0d0221;min-height:100vh}
 #root{position:relative;z-index:1}
 .wrap{max-width:840px;margin:0 auto;padding:2rem 1rem 4rem;font-family:'Crimson Pro',serif;color:var(--c-body);position:relative}
 .title{font-family:'Cinzel',serif;font-size:clamp(1.2rem,3.5vw,1.8rem);font-weight:600;letter-spacing:.08em;color:var(--c-title);text-align:center}
+/* Keep the title clear of the More Tools button. Wide screens inset it evenly so
+   long book names wrap before reaching the button; narrow screens have no room
+   beside it, so the title drops below instead. */
+.title{padding:0 9.6rem}
+@media (max-width:700px){.title{padding:0;margin-top:2.2rem}}
 .subtitle{font-style:italic;color:var(--c-muted);text-align:center;margin:.3rem 0 1.6rem;font-size:1rem}
 .range-card{background:var(--c-card);border:1px solid var(--c-border);border-radius:12px;padding:1rem 1.4rem;margin-bottom:1.4rem;backdrop-filter:blur(4px)}
 .range-label{font-family:'Cinzel',serif;font-size:.68rem;letter-spacing:.1em;color:var(--c-vmuted);margin-bottom:.7rem;text-align:center}
@@ -87,6 +92,10 @@ input.vnum-blank{width:36px !important;text-align:center;font-family:'Cinzel',se
 .kq-nav-btn{font-family:'Cinzel',serif;font-size:.7rem;letter-spacing:.08em;padding:.38rem 1rem;border-radius:20px;border:1px solid var(--c-accent-a);background:var(--c-sel);color:var(--c-accent);cursor:pointer;transition:all .18s;white-space:nowrap}
 .kq-nav-btn:hover{background:var(--c-card);border-color:var(--c-accent);filter:brightness(1.15)}
 .kq-nav-btn.active{background:var(--c-card);border-color:var(--c-accent)}
+/* Filled-gold call to action: the mainframe's way into More Tools. Carries two
+   classes so the modifier outranks the base rule whatever the source order. */
+.kq-nav-btn.tools-cta{font-size:.88rem;padding:.6rem 1.6rem;letter-spacing:.1em;font-weight:600;background:linear-gradient(135deg,#e3c04a,#c9a227);border:1px solid #efd77a;color:var(--c-btn-text);box-shadow:0 2px 16px rgba(201,162,39,.45)}
+.kq-nav-btn.tools-cta:hover{background:linear-gradient(135deg,#f2d264,#d8b232);border-color:#f7e49b;filter:none;box-shadow:0 4px 22px rgba(201,162,39,.65)}
 /* ─── KEYWORD QUIZ ─── */
 .kq-wrap{max-width:720px;margin:0 auto;padding:2rem 1rem 4rem;font-family:'Crimson Pro',serif;color:var(--c-body);position:relative}
 .kq-title{font-family:'Cinzel',serif;font-size:clamp(1.1rem,3vw,1.6rem);font-weight:600;letter-spacing:.08em;color:var(--c-title);text-align:center}
@@ -289,6 +298,11 @@ body{background:#0d0221;min-height:100vh}
 #root{position:relative;z-index:1}
 .wrap{max-width:840px;margin:0 auto;padding:2rem 1rem 4rem;font-family:'Crimson Pro',serif;color:var(--c-body);position:relative}
 .title{font-family:'Cinzel',serif;font-size:clamp(1.2rem,3.5vw,1.8rem);font-weight:600;letter-spacing:.08em;color:var(--c-title);text-align:center}
+/* Keep the title clear of the More Tools button. Wide screens inset it evenly so
+   long book names wrap before reaching the button; narrow screens have no room
+   beside it, so the title drops below instead. */
+.title{padding:0 9.6rem}
+@media (max-width:700px){.title{padding:0;margin-top:2.2rem}}
 .subtitle{font-style:italic;color:var(--c-muted);text-align:center;margin:.3rem 0 1.6rem;font-size:1rem}
 .range-card{background:var(--c-card);border:1px solid var(--c-border);border-radius:12px;padding:1rem 1.4rem;margin-bottom:1.4rem;backdrop-filter:blur(4px)}
 .range-label{font-family:'Cinzel',serif;font-size:.68rem;letter-spacing:.1em;color:var(--c-vmuted);margin-bottom:.7rem;text-align:center}
@@ -349,6 +363,10 @@ input.vnum-blank{width:36px !important;text-align:center;font-family:'Cinzel',se
 .kq-nav-btn{font-family:'Cinzel',serif;font-size:.7rem;letter-spacing:.08em;padding:.38rem 1rem;border-radius:20px;border:1px solid var(--c-accent-a);background:var(--c-sel);color:var(--c-accent);cursor:pointer;transition:all .18s;white-space:nowrap}
 .kq-nav-btn:hover{background:var(--c-card);border-color:var(--c-accent);filter:brightness(1.15)}
 .kq-nav-btn.active{background:var(--c-card);border-color:var(--c-accent)}
+/* Filled-gold call to action: the mainframe's way into More Tools. Carries two
+   classes so the modifier outranks the base rule whatever the source order. */
+.kq-nav-btn.tools-cta{font-size:.88rem;padding:.6rem 1.6rem;letter-spacing:.1em;font-weight:600;background:linear-gradient(135deg,#e3c04a,#c9a227);border:1px solid #efd77a;color:var(--c-btn-text);box-shadow:0 2px 16px rgba(201,162,39,.45)}
+.kq-nav-btn.tools-cta:hover{background:linear-gradient(135deg,#f2d264,#d8b232);border-color:#f7e49b;filter:none;box-shadow:0 4px 22px rgba(201,162,39,.65)}
 /* ─── KEYWORD QUIZ ─── */
 .kq-wrap{max-width:720px;margin:0 auto;padding:2rem 1rem 4rem;font-family:'Crimson Pro',serif;color:var(--c-body);position:relative}
 .kq-title{font-family:'Cinzel',serif;font-size:clamp(1.1rem,3vw,1.6rem);font-weight:600;letter-spacing:.08em;color:var(--c-title);text-align:center}
@@ -8675,9 +8693,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       if(!tags || !tags.length) return;
       const boxes = stBuildBoxes(v.t, tags, stQuoteIndex[key], m);
       if(!boxes) return;
-      // 10s on the clock, plus 1.5s for every word that has to be typed
+      // 25s on the clock, plus 1.5s for every word that has to be typed
       const words = boxes.reduce((a,b)=>a+b.expect.trim().split(/\s+/).filter(Boolean).length,0);
-      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(10+1.5*words),
+      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(25+1.5*words),
                  uniqueN: (stQuoteIndex[key]&&stQuoteIndex[key].uniqueN)||0 });
     });
     return out;
@@ -8877,7 +8895,7 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
               {mode==='verse'
                 ? <>Each verse appears with its speaker tag blanked out. Type the missing tag — the whole thing goes in one box, however many words it is.</>
                 : <>Only the unique jump point of the quote is shown — the shortest opening no other quote in the material shares. Fill in the rest of the quote <em>and</em> the speaker tag. A tag sitting mid-quote splits the remainder into two boxes.</>}
-              {' '}The clock is 10 seconds plus 1.5 seconds for every word you have to type,
+              {' '}The clock is 25 seconds plus 1.5 seconds for every word you have to type,
               so it scales with the verse. Every box you get right is worth{' '}
               <strong style={{color:'#c4a8ff'}}>1 point</strong>.
             </div>
@@ -9467,7 +9485,7 @@ function App({ onScore }){
   return (
     <div className="wrap">
       <div className="top-nav">
-        <button className="kq-nav-btn" onClick={()=>setPage('tools')}>More Tools</button>
+        <button className="kq-nav-btn tools-cta" onClick={()=>setPage('tools')}>More Tools</button>
       </div>
       <div className="title">Wardify — John</div>
       <div className="subtitle">New International Version</div>
@@ -17420,9 +17438,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       if(!tags || !tags.length) return;
       const boxes = stBuildBoxes(v.t, tags, stQuoteIndex[key], m);
       if(!boxes) return;
-      // 10s on the clock, plus 1.5s for every word that has to be typed
+      // 25s on the clock, plus 1.5s for every word that has to be typed
       const words = boxes.reduce((a,b)=>a+b.expect.trim().split(/\s+/).filter(Boolean).length,0);
-      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(10+1.5*words),
+      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(25+1.5*words),
                  uniqueN: (stQuoteIndex[key]&&stQuoteIndex[key].uniqueN)||0 });
     });
     return out;
@@ -17622,7 +17640,7 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
               {mode==='verse'
                 ? <>Each verse appears with its speaker tag blanked out. Type the missing tag — the whole thing goes in one box, however many words it is.</>
                 : <>Only the unique jump point of the quote is shown — the shortest opening no other quote in the material shares. Fill in the rest of the quote <em>and</em> the speaker tag. A tag sitting mid-quote splits the remainder into two boxes.</>}
-              {' '}The clock is 10 seconds plus 1.5 seconds for every word you have to type,
+              {' '}The clock is 25 seconds plus 1.5 seconds for every word you have to type,
               so it scales with the verse. Every box you get right is worth{' '}
               <strong style={{color:'#c4a8ff'}}>1 point</strong>.
             </div>
@@ -18212,7 +18230,7 @@ function App({ onScore }){
   return (
     <div className="wrap">
       <div className="top-nav">
-        <button className="kq-nav-btn" onClick={()=>setPage('tools')}>More Tools</button>
+        <button className="kq-nav-btn tools-cta" onClick={()=>setPage('tools')}>More Tools</button>
       </div>
       <div className="title">Wardify — Acts</div>
       <div className="subtitle">New International Version</div>
@@ -27190,9 +27208,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       if(!tags || !tags.length) return;
       const boxes = stBuildBoxes(v.t, tags, stQuoteIndex[key], m);
       if(!boxes) return;
-      // 10s on the clock, plus 1.5s for every word that has to be typed
+      // 25s on the clock, plus 1.5s for every word that has to be typed
       const words = boxes.reduce((a,b)=>a+b.expect.trim().split(/\s+/).filter(Boolean).length,0);
-      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(10+1.5*words),
+      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(25+1.5*words),
                  uniqueN: (stQuoteIndex[key]&&stQuoteIndex[key].uniqueN)||0 });
     });
     return out;
@@ -27392,7 +27410,7 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
               {mode==='verse'
                 ? <>Each verse appears with its speaker tag blanked out. Type the missing tag — the whole thing goes in one box, however many words it is.</>
                 : <>Only the unique jump point of the quote is shown — the shortest opening no other quote in the material shares. Fill in the rest of the quote <em>and</em> the speaker tag. A tag sitting mid-quote splits the remainder into two boxes.</>}
-              {' '}The clock is 10 seconds plus 1.5 seconds for every word you have to type,
+              {' '}The clock is 25 seconds plus 1.5 seconds for every word you have to type,
               so it scales with the verse. Every box you get right is worth{' '}
               <strong style={{color:'#c4a8ff'}}>1 point</strong>.
             </div>
@@ -27982,7 +28000,7 @@ function App({ onScore }){
   return (
     <div className="wrap">
       <div className="top-nav">
-        <button className="kq-nav-btn" onClick={()=>setPage('tools')}>More Tools</button>
+        <button className="kq-nav-btn tools-cta" onClick={()=>setPage('tools')}>More Tools</button>
       </div>
       <div className="title">Wardify — Matthew</div>
       <div className="subtitle">New International Version</div>
@@ -35154,9 +35172,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       if(!tags || !tags.length) return;
       const boxes = stBuildBoxes(v.t, tags, stQuoteIndex[key], m);
       if(!boxes) return;
-      // 10s on the clock, plus 1.5s for every word that has to be typed
+      // 25s on the clock, plus 1.5s for every word that has to be typed
       const words = boxes.reduce((a,b)=>a+b.expect.trim().split(/\s+/).filter(Boolean).length,0);
-      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(10+1.5*words),
+      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(25+1.5*words),
                  uniqueN: (stQuoteIndex[key]&&stQuoteIndex[key].uniqueN)||0 });
     });
     return out;
@@ -35356,7 +35374,7 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
               {mode==='verse'
                 ? <>Each verse appears with its speaker tag blanked out. Type the missing tag — the whole thing goes in one box, however many words it is.</>
                 : <>Only the unique jump point of the quote is shown — the shortest opening no other quote in the material shares. Fill in the rest of the quote <em>and</em> the speaker tag. A tag sitting mid-quote splits the remainder into two boxes.</>}
-              {' '}The clock is 10 seconds plus 1.5 seconds for every word you have to type,
+              {' '}The clock is 25 seconds plus 1.5 seconds for every word you have to type,
               so it scales with the verse. Every box you get right is worth{' '}
               <strong style={{color:'#c4a8ff'}}>1 point</strong>.
             </div>
@@ -35946,7 +35964,7 @@ function App({ onScore }){
   return (
     <div className="wrap">
       <div className="top-nav">
-        <button className="kq-nav-btn" onClick={()=>setPage('tools')}>More Tools</button>
+        <button className="kq-nav-btn tools-cta" onClick={()=>setPage('tools')}>More Tools</button>
       </div>
       <div className="title">Wardify — Luke</div>
       <div className="subtitle">New International Version</div>
@@ -43052,7 +43070,7 @@ function App({ onScore }){
   return (
     <div className="wrap">
       <div className="top-nav">
-        <button className="kq-nav-btn" onClick={()=>setPage('tools')}>More Tools</button>
+        <button className="kq-nav-btn tools-cta" onClick={()=>setPage('tools')}>More Tools</button>
       </div>
       <div className="title">Wardify — Corinthians</div>
       <div className="subtitle">New International Version</div>
@@ -49927,7 +49945,7 @@ function App({ onScore }){
   return (
     <div className="wrap">
       <div className="top-nav">
-        <button className="kq-nav-btn" onClick={()=>setPage('tools')}>More Tools</button>
+        <button className="kq-nav-btn tools-cta" onClick={()=>setPage('tools')}>More Tools</button>
       </div>
       <div className="title">Wardify — Galatians · Ephesians · Philippians · Colossians</div>
       <div className="subtitle">New International Version</div>
@@ -56472,7 +56490,7 @@ function App({ onScore }){
   return (
     <div className="wrap">
       <div className="top-nav">
-        <button className="kq-nav-btn" onClick={()=>setPage('tools')}>More Tools</button>
+        <button className="kq-nav-btn tools-cta" onClick={()=>setPage('tools')}>More Tools</button>
       </div>
       <div className="title">Wardify — Romans · James</div>
       <div className="subtitle">New International Version</div>
@@ -63542,7 +63560,7 @@ function App({ onScore }){
   return (
     <div className="wrap">
       <div className="top-nav">
-        <button className="kq-nav-btn" onClick={()=>setPage('tools')}>More Tools</button>
+        <button className="kq-nav-btn tools-cta" onClick={()=>setPage('tools')}>More Tools</button>
       </div>
       <div className="title">Wardify — Hebrews · 1 &amp; 2 Peter</div>
       <div className="subtitle">New International Version</div>
