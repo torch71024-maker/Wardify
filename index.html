@@ -923,6 +923,28 @@ window.wardifyLogScore = (function(){
       pct:pct,points:pts,reason:reason,context:context||'finished',
       counts_for_avg:countsForAvg});
   }
+  function logSpeakerTags(correct, total, context){
+    var lim=getEffectiveLimits();
+    var pts=0,reason='';
+    var dailySoFar=getDailyPoints('Speaker Tags');
+    var remaining=Math.max(0,lim.tool-dailySoFar);
+    // 1 point per correct speaker tag, under the standard per-tool daily cap.
+    var rawPts=Math.round(correct*1*100)/100;
+    if(total===0){reason='No speaker tags attempted';}
+    else if(correct===0){reason='No correct speaker tags';}
+    else if(remaining<=0){reason='Daily cap reached ('+lim.tool+' pts/day for Speaker Tags)';}
+    else{
+      pts=Math.min(rawPts,remaining);pts=Math.round(pts*100)/100;
+      if(pts<rawPts){reason='Capped at daily limit. Earned '+pts+' of '+rawPts+' eligible.';}
+      else{reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x 1)';}
+    }
+    if(pts>0) addDailyPoints('Speaker Tags',pts);
+    var pct=total>0?Math.round((correct/total)*100):0;
+    queueScore({_ts:Date.now(),player:getPlayer(),device:getDevice(),
+      date:new Date().toLocaleDateString(),time:new Date().toLocaleTimeString(),
+      tool:'Speaker Tags',correct:correct,total:total,pct:pct,points:pts,
+      reason:reason,context:context||'finished',counts_for_avg:1});
+  }
   function logDrag(correct, total, context){
     var lim=getEffectiveLimits();
     var pts=0,reason='';
@@ -944,7 +966,7 @@ window.wardifyLogScore = (function(){
       tool:'Drag Study',correct:correct,total:total,pct:pct,points:pts,
       reason:reason,context:context||'finished',counts_for_avg:1});
   }
-  return { mainframe: logMainframe, quiz: logQuizTool, drag: logDrag };
+  return { mainframe: logMainframe, quiz: logQuizTool, drag: logDrag, speakerTags: logSpeakerTags };
 })();
 /* ────────────────────────────────────────────────────────────
    WARDIFY ACTIVITY TRACKER — flushes in-progress scores on tab close.
@@ -8333,7 +8355,719 @@ function AnswerJudgeMaterialPage({ onBack }){
   );
 }
 
-function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSectionLocator, onOddOneOut, onSituationQuotations, onAnswerJudge, onH2H }) {
+/* ═══════════ SPEAKER TAGS ═══════════════════════════════════════════════
+   A speaker tag is the narrative attribution beside a quotation:
+     Jesus said to them, "..."       -> "Jesus said to them"
+     "I don't know," he said.        -> "he said"
+     "My food," said Jesus, "is..."  -> "said Jesus"
+   Quote state is carried across verses within a chapter, so a verse that only
+   closes a quotation opened earlier is not mistaken for narrative.
+   ════════════════════════════════════════════════════════════════════════ */
+var ST_SPEECH = /\b(said|says|saying|replied|replies|answered|answers|asked|asks|asking|told|tells|declared|declares|cried|cries|shouted|shouts|spoke|exclaimed|insisted|urged|urges|responded|remarked|protested|objected|demanded|demands|inquired|testified|testifies|commanded|commands|instructed|warned|warns|rebuked|rebukes|promised|swore|confessed|denied|denies|admitted|agreed|muttered|grumbled|whispered|announced|proclaimed|begged|pleaded|greeted|sang|prophesied|complained|argued|questioned|interrupted|prayed|called out|calls out)\b/i;
+var ST_SUBORD = /\b(because|when|while|after|before|since|although|though|as soon as|if|unless)\b/ig;
+var ST_TRIMSET = ',.;:!?—–- ';
+
+function stTrim(s){
+  var a = 0, b = s.length;
+  while(a < b && ST_TRIMSET.indexOf(s.charAt(a)) >= 0) a++;
+  while(b > a && ST_TRIMSET.indexOf(s.charAt(b-1)) >= 0) b--;
+  return s.slice(a, b);
+}
+function stSpans(text, startInq){
+  var opens = {}, closes = {}, i;
+  for(i = 0; i < text.length; i++){
+    if(text.charAt(i) !== '"') continue;
+    var prev = i ? text.charAt(i-1) : ' ';
+    var nxt  = (i+1 < text.length) ? text.charAt(i+1) : ' ';
+    if('.!?,;\'’'.indexOf(prev) >= 0 && (nxt === ' ' || nxt === '\n')) closes[i] = 1;
+    else if(!(nxt === ' ' || nxt === '\n')) opens[i] = 1;
+    else closes[i] = 1;
+  }
+  var marks = [];
+  for(i = 0; i < text.length; i++){
+    if(opens[i]) marks.push([i, 'o']);
+    else if(closes[i]) marks.push([i, 'c']);
+  }
+  var out = [], pos = 0, inq = !!startInq;
+  for(i = 0; i < marks.length; i++){
+    var j = marks[i][0];
+    if(j > pos) out.push([inq ? 'quote' : 'narr', pos, j]);
+    inq = (marks[i][1] === 'o');
+    pos = j + 1;
+  }
+  if(pos < text.length) out.push([inq ? 'quote' : 'narr', pos, text.length]);
+  return { spans: out, inq: inq };
+}
+function stClause(raw){
+  var s = raw, parts = s.split(','), i;
+  for(i = parts.length - 1; i >= 0; i--){
+    var cand = parts.slice(i).join(',');
+    if(ST_SPEECH.test(cand)){ s = cand; break; }
+  }
+  var last = null, m;
+  ST_SUBORD.lastIndex = 0;
+  while((m = ST_SUBORD.exec(s)) !== null){
+    var end = m.index + m[0].length;
+    if(ST_SPEECH.test(s.slice(end))) last = end;
+  }
+  if(last !== null) s = s.slice(last);
+  return s;
+}
+function stTagsForChapter(verses){
+  var out = {}, inq = false, k;
+  for(k = 0; k < verses.length; k++){
+    var text = verses[k].t;
+    var r = stSpans(text, inq);
+    var found = [];
+    if(text.indexOf('"') >= 0){
+      for(var i = 0; i < r.spans.length; i++){
+        var sp = r.spans[i];
+        if(sp[0] !== 'narr') continue;
+        var raw = text.slice(sp[1], sp[2]);
+        if(!ST_SPEECH.test(raw)) continue;
+        var t = stTrim(stClause(raw));
+        if(!t) continue;
+        if(t.split(/\s+/).filter(Boolean).length > 12) continue;
+        var off = text.indexOf(t, sp[1]);
+        if(off < 0 || off + t.length > sp[2]) continue;
+        found.push([t, off, off + t.length]);
+      }
+    }
+    if(found.length) out[verses[k].v] = found;
+    inq = r.inq;
+  }
+  return out;
+}
+/* ── SITUATIONS MODE: quote extraction and unique jump points ─────────────
+   The quote of a verse is its quoted segments joined. Its unique point is the
+   shortest word-prefix no other quote in the WHOLE material shares — the same
+   rule the Situation Quotations tool uses. Uniqueness is resolved by counting
+   prefixes once across the corpus rather than comparing every pair.
+   ──────────────────────────────────────────────────────────────────────── */
+var ST_UNIQ_CAP = 30;   // Matt 7:25 / 7:27 stay identical for 16 words
+
+function stQuoteWords(text, segs){
+  /* Every word of the quote, in order, with where it ends in the verse. */
+  var out = [], i, m, re;
+  for(i = 0; i < segs.length; i++){
+    var a = segs[i][0], sub = text.slice(segs[i][0], segs[i][1]);
+    re = /\S+/g;
+    while((m = re.exec(sub)) !== null){
+      var nw = m[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+      if(!nw) continue;
+      out.push({ norm: nw, segIdx: i, end: a + m.index + m[0].length });
+    }
+  }
+  return out;
+}
+function stBuildQuoteIndex(){
+  var byRef = {}, corpus = [];
+  CHAPTERS_DATA.forEach(function(cd){
+    var inq = false;
+    cd.verses.forEach(function(v){
+      var r = stSpans(v.t, inq);
+      inq = r.inq;
+      var segs = [];
+      for(var i = 0; i < r.spans.length; i++){
+        var sp = r.spans[i];
+        if(sp[0] === 'quote' && v.t.slice(sp[1], sp[2]).trim()) segs.push([sp[1], sp[2]]);
+      }
+      if(!segs.length) return;
+      var words = stQuoteWords(v.t, segs);
+      if(!words.length) return;
+      var rec = { ch: cd.ch, v: v.v, segs: segs, words: words,
+                  norm: words.map(function(w){ return w.norm; }).join(' '), uniqueN: 0 };
+      byRef[cd.ch + '-' + v.v] = rec;
+      corpus.push(rec);
+    });
+  });
+  var cnt = {};
+  corpus.forEach(function(q){
+    var w = q.norm.split(' '), lim = Math.min(w.length, ST_UNIQ_CAP);
+    for(var L = 1; L <= lim; L++){
+      var p = w.slice(0, L).join(' ');
+      cnt[p] = (cnt[p] || 0) + 1;
+    }
+  });
+  corpus.forEach(function(q){
+    var w = q.norm.split(' '), lim = Math.min(w.length, ST_UNIQ_CAP);
+    for(var L = 1; L <= lim; L++){
+      if(cnt[w.slice(0, L).join(' ')] === 1){ q.uniqueN = L; break; }
+    }
+  });
+  return byRef;
+}
+/* Boxes for one verse. mode 'verse' blanks only the speaker tags; mode
+   'situations' also blanks the quote after its unique point. */
+function stBuildBoxes(text, tags, quote, mode){
+  var boxes = [], i;
+  for(i = 0; i < tags.length; i++){
+    boxes.push({ kind: 'tag', expect: tags[i][0], a: tags[i][1], b: tags[i][2] });
+  }
+  if(mode === 'situations'){
+    if(!quote || !quote.uniqueN) return null;          // never becomes unique
+    var cut = quote.words[quote.uniqueN - 1];
+    for(i = 0; i < quote.segs.length; i++){
+      var a = quote.segs[i][0], b = quote.segs[i][1];
+      if(i < cut.segIdx) continue;                      // wholly inside the shown prefix
+      var start = (i === cut.segIdx) ? cut.end : a;
+      var piece = text.slice(start, b);
+      if(!piece.replace(/[^a-zA-Z0-9]/g, '')) continue; // nothing left to type
+      boxes.push({ kind: 'quote', expect: piece.trim(), a: start, b: b });
+    }
+    if(!boxes.some(function(x){ return x.kind === 'quote'; })) return null;
+  }
+  boxes.sort(function(x, y){ return x.a - y.a; });
+  /* a tag can sit inside a quote span; drop any box swallowed by another */
+  var keep = [];
+  for(i = 0; i < boxes.length; i++){
+    var ok = true;
+    for(var j = 0; j < boxes.length; j++){
+      if(i !== j && boxes[j].a <= boxes[i].a && boxes[i].b <= boxes[j].b
+         && !(boxes[j].a === boxes[i].a && boxes[j].b === boxes[i].b && j > i)) { ok = false; break; }
+    }
+    if(ok) keep.push(boxes[i]);
+  }
+  return keep.length ? keep : null;
+}
+/* ── Pastel rainbow waves ───────────────────────────────────────────────── */
+function useSpeakerTagsCanvas(canvasRef){
+  React.useEffect(function(){
+    var c = canvasRef.current;
+    if(!c) return;
+    var ctx = c.getContext('2d');
+    var W = c.width = window.innerWidth, H = c.height = window.innerHeight;
+    var bands = [
+      'rgba(255,170,190,0.46)', 'rgba(255,200,160,0.44)', 'rgba(252,240,160,0.42)',
+      'rgba(176,232,186,0.42)', 'rgba(162,210,245,0.44)', 'rgba(196,180,245,0.46)'
+    ];
+    var raf, t = 0;
+    function draw(){
+      raf = requestAnimationFrame(draw);
+      t += 0.0042;
+      var g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, '#fbf5ff');
+      g.addColorStop(0.5, '#f4f8ff');
+      g.addColorStop(1, '#eef9f6');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+      for(var i = 0; i < bands.length; i++){
+        var amp = H * 0.05 + i * 7;
+        var base = H * (0.22 + i * 0.112);
+        var ph = t * (0.55 + i * 0.16) + i * 0.95;
+        ctx.beginPath();
+        ctx.moveTo(0, H);
+        for(var x = 0; x <= W; x += 12){
+          var y = base
+            + Math.sin(ph + x * 0.0040) * amp
+            + Math.sin(ph * 0.7 + x * 0.0011) * amp * 0.45;
+          if(x === 0) ctx.lineTo(0, y); else ctx.lineTo(x, y);
+        }
+        ctx.lineTo(W, H);
+        ctx.closePath();
+        ctx.fillStyle = bands[i];
+        ctx.fill();
+      }
+    }
+    draw();
+    function onResize(){ W = c.width = window.innerWidth; H = c.height = window.innerHeight; }
+    window.addEventListener('resize', onResize);
+    return function(){ cancelAnimationFrame(raf); window.removeEventListener('resize', onResize); };
+  }, [canvasRef]);
+}
+const ST_SEL_KEY = 'wardify_st_sel_v1';
+function stSaveSel(obj){ try{ localStorage.setItem(ST_SEL_KEY, JSON.stringify(obj)); }catch(e){} }
+function stLoadSel(){ try{ const r = localStorage.getItem(ST_SEL_KEY); return r?JSON.parse(r):null; }catch(e){ return null; } }
+
+function SpeakerTagsPage({ onBack, initialCustomVerses }){
+  const canvasRef = React.useRef(null);
+  useSpeakerTagsCanvas(canvasRef);
+  React.useEffect(()=>{ if(window.BgMgr) window.BgMgr.setToolsMode(true); return()=>{ if(window.BgMgr) window.BgMgr.setToolsMode(false); }; },[]);
+  const allChapters = CHAPTERS_DATA.map(c=>c.ch);
+  const saved = React.useMemo(()=>stLoadSel(),[]);
+  // ── Setup state ──
+  const [phase, setPhase] = React.useState('setup');
+  const [mode, setMode] = React.useState(saved?.mode||'verse');
+  const [selMode, setSelMode] = React.useState(saved?.selMode||'chapter');
+  const [selChs, setSelChs] = React.useState(()=>new Set(saved?.selChs||[]));
+  const [sChIdx, setSChIdx] = React.useState(saved?.sChIdx??0);
+  const [sV, setSV] = React.useState(saved?.sV??1);
+  const [eChIdx, setEChIdx] = React.useState(saved?.eChIdx??0);
+  const [eV, setEV] = React.useState(saved?.eV??CHAPTERS_DATA[0].verses.length);
+  const [saveFlash, setSaveFlash] = React.useState(false);
+  const [inlineOpenChs, setInlineOpenChs] = React.useState(new Set());
+  const [inlinePicked, setInlinePicked] = React.useState(()=>{
+    if(saved?.inlinePicked) return new Set(saved.inlinePicked);
+    if(initialCustomVerses) return new Set(initialCustomVerses.map(v=>`${v.ch}-${v.v}`));
+    return new Set();
+  });
+  // ── Game state ──
+  const [pool, setPool] = React.useState([]);
+  const [qIdx, setQIdx] = React.useState(0);
+  const [vals, setVals] = React.useState([]);
+  const [locked, setLocked] = React.useState(false);
+  const [wasTimeout, setWasTimeout] = React.useState(false);
+  const [history, setHistory] = React.useState([]);
+  // Placeholder only; startQuiz/advance replace this with the verse's own
+  // budget (10s + 1.5s per word). Kept positive so an early tick can't
+  // register as a timeout.
+  const [timeLeft, setTimeLeft] = React.useState(20);
+  const timerRef = React.useRef(null);
+
+  // Tags come from the WHOLE chapter so the in-quote state carried between
+  // verses stays right; unique points come from the WHOLE material.
+  const stTagIndex = React.useMemo(()=>{
+    const idx = {};
+    CHAPTERS_DATA.forEach(cd=>{
+      const t = stTagsForChapter(cd.verses);
+      Object.keys(t).forEach(vn=>{ idx[cd.ch+'-'+vn] = t[vn]; });
+    });
+    return idx;
+  },[]);
+  const stQuoteIndex = React.useMemo(()=>stBuildQuoteIndex(),[]);
+
+  React.useEffect(()=>{
+    if(phase!=='playing' || locked) return;
+    if(timeLeft<=0){ lockIn(true); return; }
+    timerRef.current = setTimeout(()=>setTimeLeft(t=>t-1),1000);
+    return()=>clearTimeout(timerRef.current);
+  },[phase,timeLeft,locked]);
+
+  function toggleInlineCh(ch){
+    setInlineOpenChs(prev=>{
+      const n = new Set(prev);
+      if(n.has(ch)){ n.delete(ch); } else { if(n.size>=2){ n.delete([...n][0]); } n.add(ch); }
+      return n;
+    });
+  }
+  function toggleInlineVerse(ch,v){
+    const key = `${ch}-${v}`;
+    setInlinePicked(prev=>{ const n=new Set(prev); n.has(key)?n.delete(key):n.add(key); return n; });
+  }
+  function inlineChHasPicked(ch){ return CHAPTERS_DATA.find(c=>c.ch===ch)?.verses.some(v=>inlinePicked.has(`${ch}-${v.v}`)); }
+  function saveSelection(){
+    stSaveSel({ mode, selMode, selChs:[...selChs], sChIdx, sV, eChIdx, eV, inlinePicked:[...inlinePicked] });
+    setSaveFlash(true); setTimeout(()=>setSaveFlash(false),1800);
+  }
+  function getVersePool(){
+    if(selMode==='chapter'){
+      const verses=[];
+      [...selChs].forEach(ch=>{ const cd=CHAPTERS_DATA.find(c=>c.ch===ch); if(cd) cd.verses.forEach(v=>verses.push({ch,v:v.v,t:v.t})); });
+      return verses;
+    }
+    if(selMode==='custom'){
+      const verses=[];
+      CHAPTERS_DATA.forEach(cd=>cd.verses.forEach(v=>{ if(inlinePicked.has(`${cd.ch}-${v.v}`)) verses.push({ch:cd.ch,v:v.v,t:v.t}); }));
+      return verses;
+    }
+    const sk=vkey(CHAPTERS_DATA[sChIdx].ch,sV), ek=vkey(CHAPTERS_DATA[eChIdx].ch,eV);
+    const verses=[];
+    CHAPTERS_DATA.forEach(cd=>cd.verses.forEach(v=>{ const k=vkey(cd.ch,v.v); if(k>=sk&&k<=ek) verses.push({ch:cd.ch,v:v.v,t:v.t}); }));
+    return verses;
+  }
+  /* Only ever the speaker-tag verses; in situations mode, only those whose
+     quote also has a unique point with something left to type. */
+  function getItems(m){
+    const out = [];
+    getVersePool().forEach(v=>{
+      const key = v.ch+'-'+v.v;
+      const tags = stTagIndex[key];
+      if(!tags || !tags.length) return;
+      const boxes = stBuildBoxes(v.t, tags, stQuoteIndex[key], m);
+      if(!boxes) return;
+      // 10s on the clock, plus 1.5s for every word that has to be typed
+      const words = boxes.reduce((a,b)=>a+b.expect.trim().split(/\s+/).filter(Boolean).length,0);
+      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(10+1.5*words),
+                 uniqueN: (stQuoteIndex[key]&&stQuoteIndex[key].uniqueN)||0 });
+    });
+    return out;
+  }
+  function startQuiz(){
+    const items = getItems(mode);
+    if(items.length<1) return;
+    const shuffled = items.slice().sort(()=>Math.random()-.5);
+    setPool(shuffled); setQIdx(0);
+    setVals(new Array(shuffled[0].boxes.length).fill(''));
+    setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(shuffled[0].secs);
+    setPhase('playing');
+  }
+  function lockIn(viaTimeout){
+    if(locked) return;
+    clearTimeout(timerRef.current);
+    const cur = pool[qIdx];
+    const marks = cur.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect));
+    setLocked(true); setWasTimeout(!!viaTimeout);
+    setHistory(h=>[...h,{ ch:cur.ch, v:cur.v, boxes:cur.boxes.map(b=>({kind:b.kind,expect:b.expect})),
+      given:vals.slice(), marks, timedOut:!!viaTimeout }]);
+  }
+  function advance(){
+    const next = qIdx+1;
+    if(next>=pool.length){ setPhase('results'); return; }
+    setQIdx(next);
+    setVals(new Array(pool[next].boxes.length).fill(''));
+    setLocked(false); setWasTimeout(false); setTimeLeft(pool[next].secs);
+  }
+  function restart(){
+    clearTimeout(timerRef.current);
+    setPhase('setup'); setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(20);
+  }
+  function tally(h){
+    return { c: h.reduce((a,x)=>a+x.marks.filter(Boolean).length,0),
+             t: h.reduce((a,x)=>a+x.marks.length,0) };
+  }
+  React.useEffect(()=>{
+    if(phase!=='results') return;
+    if(window.wardifyLogScore && window.wardifyLogScore.speakerTags){
+      const s = tally(history);
+      window.wardifyLogScore.speakerTags(s.c, s.t);
+    }
+  },[phase]);
+  React.useEffect(()=>{
+    if(phase!=='playing' || !window.wardifyActivity) return;
+    window.wardifyActivity.set(function(){
+      if(window.wardifyLogScore && window.wardifyLogScore.speakerTags && history.length>0){
+        const s = tally(history);
+        window.wardifyLogScore.speakerTags(s.c, s.t, 'tab-closed');
+      }
+    });
+    return function(){ if(window.wardifyActivity) window.wardifyActivity.set(null); };
+  },[phase, history]);
+
+  const dc = {background:'rgba(22,22,28,0.90)',border:'1px solid rgba(90,90,110,0.4)',borderRadius:14,backdropFilter:'blur(8px)'};
+  const lbl = {fontFamily:'Cinzel,serif',fontSize:'.6rem',letterSpacing:'.12em',color:'rgba(200,200,220,0.45)',marginBottom:'.7rem'};
+
+  /* ─── SETUP ─── */
+  if(phase==='setup'){
+    const items = getItems(mode);
+    const boxCount = items.reduce((a,x)=>a+x.boxes.length,0);
+    const enough = items.length>=1;
+    return (
+      <div style={{position:'relative',minHeight:'100vh'}}>
+        <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+        <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+          <div style={{position:'fixed',top:'1.1rem',left:'1rem',zIndex:60,display:'flex',gap:'.6rem'}}>
+            <button className="kq-nav-btn" onClick={onBack}>← Back</button>
+          </div>
+          <div style={{paddingTop:'3.5rem',textAlign:'center',marginBottom:'1.6rem'}}>
+            <div style={{fontFamily:'Cinzel,serif',fontSize:'1.55rem',letterSpacing:'.08em',color:'#2a2440',marginBottom:'.3rem',textShadow:'0 1px 10px rgba(255,255,255,0.6)'}}>Speaker Tags</div>
+            <div style={{fontStyle:'italic',fontSize:'.88rem',color:'#4a4466',textShadow:'0 1px 8px rgba(255,255,255,0.7)'}}>Who said it — fill the blank before the clock runs out</div>
+          </div>
+          {/* Mode */}
+          <div style={{...dc,padding:'1.1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>MODE</div>
+            <div style={{display:'flex',gap:'1rem',justifyContent:'center',flexWrap:'wrap'}}>
+              {[['verse','Full Verse'],['situations','Situations']].map(([val,label])=>{
+                const on=mode===val;
+                return <button key={val} onClick={()=>setMode(val)}
+                  style={{fontFamily:'Cinzel,serif',fontSize:'.82rem',padding:'.7rem 1.4rem',minWidth:'165px',borderRadius:9,
+                    border:`1px solid ${on?'rgba(160,120,255,0.65)':'rgba(90,90,110,0.35)'}`,
+                    background:on?'rgba(120,80,220,0.22)':'rgba(25,25,35,0.6)',
+                    color:on?'#c4a8ff':'rgba(180,180,200,0.5)',cursor:'pointer',transition:'all .15s',lineHeight:1.5}}>
+                  {label}
+                </button>;
+              })}
+            </div>
+            <div style={{textAlign:'center',marginTop:'.55rem',fontStyle:'italic',fontSize:'.73rem',color:'rgba(170,170,195,0.55)'}}>
+              {mode==='verse'
+                ? 'The whole verse, with only the speaker tag blanked'
+                : 'Only the quote’s unique jump point is shown — fill in the rest of the quote and the tag'}
+            </div>
+          </div>
+          {/* Passage selection */}
+          <div style={{...dc,padding:'1.1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>PASSAGE SELECTION</div>
+            <div style={{display:'flex',gap:'.5rem',justifyContent:'center',marginBottom:'1rem',flexWrap:'wrap'}}>
+              {['chapter','range','custom'].map(m=>{
+                const on=selMode===m;
+                return <button key={m} onClick={()=>setSelMode(m)} style={{fontFamily:'Cinzel,serif',fontSize:'.74rem',padding:'.5rem 1rem',borderRadius:8,border:`1px solid ${on?'rgba(160,120,255,0.7)':'rgba(100,100,130,0.35)'}`,background:on?'rgba(120,80,220,0.22)':'rgba(30,30,40,0.6)',color:on?'#c4a8ff':'rgba(180,180,200,0.5)',cursor:'pointer',transition:'all .15s'}}>
+                  {m==='chapter'?'Chapter(s)':m==='range'?'Passage Range':'Custom Verses'}
+                </button>;
+              })}
+            </div>
+            {selMode==='chapter' && (
+              <>
+                <div style={{display:'flex',flexWrap:'wrap',gap:'.4rem',justifyContent:'center',marginBottom:'.5rem'}}>
+                  {allChapters.map(ch=>{
+                    const on=selChs.has(ch);
+                    return <button key={ch} onClick={()=>setSelChs(p=>{const n=new Set(p);n.has(ch)?n.delete(ch):n.add(ch);return n;})}
+                      style={{fontFamily:'Cinzel,serif',fontSize:'.72rem',width:'2.6rem',height:'2.6rem',borderRadius:7,border:`1px solid ${on?'rgba(160,120,255,0.6)':'rgba(90,90,110,0.35)'}`,background:on?'rgba(120,80,220,0.2)':'rgba(25,25,35,0.7)',color:on?'#c4a8ff':'rgba(160,160,180,0.45)',cursor:'pointer',transition:'all .15s'}}>
+                      {ch}</button>;
+                  })}
+                </div>
+                <div style={{display:'flex',gap:'.5rem',justifyContent:'center'}}>
+                  <button onClick={()=>setSelChs(new Set(allChapters))} style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',padding:'.2rem .65rem',borderRadius:6,border:'1px solid rgba(90,90,110,0.35)',background:'rgba(30,30,40,0.6)',color:'rgba(180,180,200,0.5)',cursor:'pointer'}}>All</button>
+                  <button onClick={()=>setSelChs(new Set())} style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',padding:'.2rem .65rem',borderRadius:6,border:'1px solid rgba(90,90,110,0.35)',background:'rgba(30,30,40,0.6)',color:'rgba(180,180,200,0.5)',cursor:'pointer'}}>None</button>
+                </div>
+              </>
+            )}
+            {selMode==='range' && (
+              <div style={{display:'flex',gap:'.55rem',justifyContent:'center',alignItems:'center',flexWrap:'wrap'}}>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>FROM</span>
+                <select className="rsel" value={sChIdx} onChange={e=>{const i=+e.target.value;setSChIdx(i);setSV(1);}}>
+                  {CHAPTERS_DATA.map((c,i)=><option key={i} value={i}>Ch.{c.ch}</option>)}
+                </select>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>v.</span>
+                <select className="rsel" value={sV} onChange={e=>setSV(+e.target.value)}>
+                  {CHAPTERS_DATA[sChIdx].verses.map(vr=><option key={vr.v} value={vr.v}>{vr.v}</option>)}
+                </select>
+                <span style={{color:'rgba(140,140,160,0.5)'}}>—</span>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>TO</span>
+                <select className="rsel" value={eChIdx} onChange={e=>{const i=+e.target.value;setEChIdx(i);setEV(CHAPTERS_DATA[i].verses.length);}}>
+                  {CHAPTERS_DATA.map((c,i)=><option key={i} value={i}>Ch.{c.ch}</option>)}
+                </select>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>v.</span>
+                <select className="rsel" value={eV} onChange={e=>setEV(+e.target.value)}>
+                  {CHAPTERS_DATA[eChIdx].verses.map(vr=><option key={vr.v} value={vr.v}>{vr.v}</option>)}
+                </select>
+              </div>
+            )}
+            {selMode==='custom' && (
+              <div>
+                <div style={{display:'flex',flexWrap:'wrap',gap:'.4rem',justifyContent:'center',marginBottom:'.6rem'}}>
+                  {allChapters.map(ch=>{
+                    const isOpen=inlineOpenChs.has(ch);
+                    const hasPicked=inlineChHasPicked(ch);
+                    return <button key={ch} onClick={()=>toggleInlineCh(ch)}
+                      style={{fontFamily:'Cinzel,serif',fontSize:'.72rem',width:'2.6rem',height:'2.6rem',borderRadius:7,position:'relative',
+                        border:`1px solid ${isOpen?'rgba(160,120,255,0.7)':hasPicked?'rgba(100,220,140,0.5)':'rgba(90,90,110,0.35)'}`,
+                        background:isOpen?'rgba(120,80,220,0.2)':hasPicked?'rgba(80,180,100,0.1)':'rgba(25,25,35,0.7)',
+                        color:isOpen?'#c4a8ff':hasPicked?'#80e098':'rgba(160,160,180,0.45)',cursor:'pointer',transition:'all .15s'}}>
+                      {ch}</button>;
+                  })}
+                </div>
+                {[...inlineOpenChs].map(ch=>{
+                  const cd=CHAPTERS_DATA.find(c=>c.ch===ch);
+                  if(!cd) return null;
+                  return (
+                    <div key={ch} style={{marginBottom:'.6rem'}}>
+                      <div style={{fontFamily:'Cinzel,serif',fontSize:'.66rem',color:'rgba(180,180,200,0.5)',marginBottom:'.3rem'}}>Chapter {ch}</div>
+                      <div style={{display:'flex',flexWrap:'wrap',gap:'.3rem'}}>
+                        {cd.verses.map(v=>{
+                          const on=inlinePicked.has(`${ch}-${v.v}`);
+                          const usable=!!stBuildBoxes(v.t, stTagIndex[ch+'-'+v.v]||[], stQuoteIndex[ch+'-'+v.v], mode);
+                          return <button key={v.v} onClick={()=>toggleInlineVerse(ch,v.v)} title={v.t.slice(0,60)+'…'}
+                            style={{fontFamily:'Cinzel,serif',fontSize:'.65rem',padding:'.25rem .55rem',borderRadius:7,
+                              border:`1px solid ${on?'rgba(100,220,140,0.5)':'rgba(90,90,110,0.3)'}`,
+                              background:on?'rgba(80,180,100,0.15)':'rgba(25,25,35,0.6)',
+                              color:on?'#80e098':usable?'rgba(200,170,255,0.65)':'rgba(150,150,170,0.32)',cursor:'pointer',transition:'all .12s'}}>
+                            {v.v}</button>;
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+                {inlineOpenChs.size===0 && (
+                  <div style={{textAlign:'center',fontStyle:'italic',fontSize:'.8rem',color:'rgba(160,160,180,0.4)',marginTop:'.3rem'}}>
+                    Tap a chapter number to pick verses — purple numbers work in this mode
+                  </div>
+                )}
+                <div style={{textAlign:'center',marginTop:'.5rem',fontSize:'.75rem',fontFamily:'Cinzel,serif',color:'rgba(160,160,180,0.45)'}}>
+                  {inlinePicked.size} verse{inlinePicked.size!==1?'s':''} selected
+                </div>
+              </div>
+            )}
+            <div style={{textAlign:'center',marginTop:'.75rem',fontFamily:'Cinzel,serif',fontSize:'.65rem',color:enough?'rgba(160,160,180,0.5)':'rgba(220,100,80,0.7)'}}>
+              {items.length} verse{items.length!==1?'s':''} · {boxCount} box{boxCount!==1?'es':''} to fill
+              {!enough?' · nothing to quiz on':''}
+            </div>
+          </div>
+          <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>HOW IT WORKS</div>
+            <div style={{fontSize:'.84rem',color:'rgba(190,190,210,0.75)',lineHeight:1.65}}>
+              {mode==='verse'
+                ? <>Each verse appears with its speaker tag blanked out. Type the missing tag — the whole thing goes in one box, however many words it is.</>
+                : <>Only the unique jump point of the quote is shown — the shortest opening no other quote in the material shares. Fill in the rest of the quote <em>and</em> the speaker tag. A tag sitting mid-quote splits the remainder into two boxes.</>}
+              {' '}The clock is 10 seconds plus 1.5 seconds for every word you have to type,
+              so it scales with the verse. Every box you get right is worth{' '}
+              <strong style={{color:'#c4a8ff'}}>1 point</strong>.
+            </div>
+          </div>
+          <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:'.7rem',marginTop:'1.1rem'}}>
+            <button onClick={saveSelection}
+              style={{fontFamily:'Cinzel,serif',fontSize:'.75rem',padding:'.45rem 1.4rem',borderRadius:8,border:'1px solid rgba(90,90,110,0.4)',background:'rgba(30,30,40,0.7)',color:saveFlash?'#80e098':'rgba(180,180,200,0.55)',cursor:'pointer',transition:'all .2s'}}>
+              {saveFlash?'✓ Saved!':'Save Selection'}
+            </button>
+            <button onClick={startQuiz} disabled={!enough}
+              style={{fontFamily:'Cinzel,serif',fontSize:'.9rem',letterSpacing:'.06em',padding:'.75rem 2.4rem',borderRadius:10,border:'none',
+                background:enough?'linear-gradient(135deg,#8844cc,#5522aa)':'rgba(60,60,80,0.4)',
+                color:enough?'#f0e8ff':'rgba(140,140,160,0.4)',cursor:enough?'pointer':'default',
+                boxShadow:enough?'0 4px 22px rgba(120,60,200,0.35)':'none',transition:'all .2s'}}>
+              Start Drill
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ─── PLAYING ─── */
+  if(phase==='playing'){
+    const current = pool[qIdx];
+    const marksNow = locked ? current.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect)) : null;
+    const sofar = tally(history);
+    const urgent = timeLeft<=5;
+    const segs = [];
+    let last = 0;
+    current.boxes.forEach((bx,i)=>{
+      if(bx.a>last) segs.push(<span key={'s'+i}>{current.t.slice(last,bx.a)}</span>);
+      const ok = marksNow ? marksNow[i] : null;
+      const bg = ok===true?'rgba(80,200,120,.16)':ok===false?'rgba(220,80,80,.16)':'rgba(40,40,55,0.88)';
+      const bd = ok===true?'#50c878':ok===false?'#e05555':'rgba(160,120,255,0.55)';
+      if(bx.kind==='quote'){
+        segs.push(
+          <textarea key={'b'+i} value={vals[i]||''} disabled={locked} rows={2}
+            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            placeholder="…the rest of the quote"
+            style={{display:'block',width:'100%',boxSizing:'border-box',margin:'.45rem 0',
+              fontFamily:"'Crimson Pro',serif",fontSize:'1rem',lineHeight:1.5,padding:'.4rem .6rem',
+              borderRadius:8,resize:'vertical',background:bg,border:`1px solid ${bd}`,color:'#f0ecff',outline:'none'}}/>
+        );
+      } else {
+        segs.push(
+          <input key={'b'+i} value={vals[i]||''} disabled={locked}
+            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); lockIn(false); } }}
+            placeholder="speaker tag"
+            style={{display:'inline-block',minWidth:'9rem',
+              width:`${Math.max(9,Math.min(22,bx.expect.length*0.62))}rem`,
+              fontFamily:"'Crimson Pro',serif",fontSize:'1rem',padding:'.15rem .5rem',margin:'0 .15rem',
+              borderRadius:6,verticalAlign:'baseline',background:bg,border:`1px solid ${bd}`,
+              color:'#f0ecff',outline:'none'}}/>
+        );
+      }
+      last = bx.b;
+    });
+    if(last<current.t.length) segs.push(<span key="end">{current.t.slice(last)}</span>);
+    return (
+      <div style={{position:'relative',minHeight:'100vh'}}>
+        <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+        <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+          <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',paddingTop:'.5rem',marginBottom:'1rem'}}>
+            <button className="kq-nav-btn" onClick={()=>{
+              if(window.wardifyLogScore&&window.wardifyLogScore.speakerTags&&history.length>0){
+                const s=tally(history); window.wardifyLogScore.speakerTags(s.c,s.t);
+              }
+              restart();
+            }}>✕ Exit</button>
+            <div style={{display:'flex',alignItems:'center',gap:'.7rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#4a4466'}}>{qIdx+1}/{pool.length}</span>
+              <div style={{background:'rgba(255,255,255,0.5)',borderRadius:20,height:4,width:80,overflow:'hidden'}}>
+                <div style={{height:'100%',background:'#8844cc',width:`${((qIdx+1)/pool.length)*100}%`,transition:'width .3s',borderRadius:20}}/>
+              </div>
+            </div>
+            <div style={{display:'flex',gap:'.4rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#1d7a3a'}}>{sofar.c}✓</span>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#a32626'}}>{sofar.t-sofar.c}✗</span>
+            </div>
+          </div>
+          <div style={{marginBottom:'.8rem'}}>
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'.3rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.62rem',color:'#4a4466'}}>
+                {current.ch}:{current.v} · {current.secs}s allowed{mode==='situations'?` · unique at ${current.uniqueN} word${current.uniqueN!==1?'s':''}`:''}
+              </span>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.8rem',color:locked?'#6a6480':urgent?'#c0392b':'#5b3aa8'}}>
+                {locked?'—':timeLeft+'s'}
+              </span>
+            </div>
+            <div style={{background:'rgba(255,255,255,0.5)',borderRadius:20,height:5,overflow:'hidden'}}>
+              <div style={{height:'100%',background:urgent?'#e05555':'#8844cc',width:`${Math.max(0,(timeLeft/Math.max(1,current.secs))*100)}%`,transition:'width .9s linear',borderRadius:20}}/>
+            </div>
+          </div>
+          <div style={{...dc,padding:'1.4rem 1.4rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={{fontSize:'1.06rem',lineHeight:2.2,color:'#e8e8f0'}}>{segs}</div>
+          </div>
+          {locked && (
+            <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'.8rem'}}>
+              <div style={lbl}>{wasTimeout?'TIME — THE ANSWERS WERE':'THE ANSWERS WERE'}</div>
+              {current.boxes.map((bx,i)=>(
+                <div key={i} style={{display:'flex',gap:'.6rem',alignItems:'baseline',marginBottom:'.4rem'}}>
+                  <span style={{color:marksNow[i]?'#44cc66':'#cc4444',fontSize:'.95rem'}}>{marksNow[i]?'✓':'✗'}</span>
+                  <span style={{fontFamily:'Cinzel,serif',fontSize:'.58rem',letterSpacing:'.1em',color:'rgba(170,150,230,0.7)',minWidth:'3.1rem'}}>
+                    {bx.kind==='quote'?'QUOTE':'TAG'}
+                  </span>
+                  <span style={{fontSize:'1rem',color:'#e8e8f0',flex:1}}>{bx.expect}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div style={{display:'flex',justifyContent:'center',gap:'.7rem'}}>
+            {!locked && (
+              <button onClick={()=>lockIn(false)}
+                style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',letterSpacing:'.05em',padding:'.65rem 2rem',borderRadius:10,border:'none',
+                  background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer',boxShadow:'0 4px 18px rgba(120,60,200,0.3)'}}>
+                Check
+              </button>
+            )}
+            {locked && (
+              <button onClick={advance}
+                style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',letterSpacing:'.05em',padding:'.65rem 2rem',borderRadius:10,border:'none',
+                  background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer',boxShadow:'0 4px 18px rgba(120,60,200,0.3)'}}>
+                {qIdx+1>=pool.length?'See Results':'Next →'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ─── RESULTS ─── */
+  const s = tally(history);
+  const pct = s.t>0?Math.round((s.c/s.t)*100):0;
+  return (
+    <div style={{position:'relative',minHeight:'100vh'}}>
+      <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+      <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+        <div style={{position:'fixed',top:'1.1rem',left:'1rem',zIndex:60}}>
+          <button className="kq-nav-btn" onClick={onBack}>← Back</button>
+        </div>
+        <div style={{paddingTop:'3.5rem',textAlign:'center',marginBottom:'1.4rem'}}>
+          <div style={{fontFamily:'Cinzel,serif',fontSize:'1.5rem',letterSpacing:'.08em',color:'#2a2440',textShadow:'0 1px 10px rgba(255,255,255,0.65)'}}>
+            Speaker Tags{mode==='situations'?' · Situations':''}
+          </div>
+          <div style={{fontSize:'2.6rem',color:'#5b3aa8',marginTop:'.5rem',textShadow:'0 1px 10px rgba(255,255,255,0.6)'}}>
+            {s.c}<span style={{fontSize:'1.2rem',color:'#4a4466'}}> / {s.t}</span>
+          </div>
+          <div style={{fontFamily:'Cinzel,serif',fontSize:'.78rem',color:'#4a4466',marginTop:'.2rem'}}>
+            {pct}% · {s.c} point{s.c!==1?'s':''} earned
+          </div>
+        </div>
+        <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'1rem',maxHeight:'46vh',overflowY:'auto'}}>
+          <div style={lbl}>EVERY BOX</div>
+          {history.map((h,i)=>(
+            <div key={i} style={{marginBottom:'.5rem',paddingBottom:'.45rem',borderBottom:'1px solid rgba(90,90,110,0.2)'}}>
+              <div style={{fontFamily:'Cinzel,serif',fontSize:'.62rem',color:'rgba(180,180,200,0.42)'}}>
+                {h.ch}:{h.v}{h.timedOut?' · timed out':''}
+              </div>
+              {h.boxes.map((bx,j)=>(
+                <div key={j} style={{display:'flex',gap:'.5rem',alignItems:'baseline'}}>
+                  <span style={{color:h.marks[j]?'#44cc66':'#cc4444',fontSize:'.85rem'}}>{h.marks[j]?'✓':'✗'}</span>
+                  <span style={{fontFamily:'Cinzel,serif',fontSize:'.55rem',letterSpacing:'.1em',color:'rgba(170,150,230,0.65)',minWidth:'2.9rem'}}>
+                    {bx.kind==='quote'?'QUOTE':'TAG'}
+                  </span>
+                  <span style={{fontSize:'.95rem',color:'#e8e8f0',flex:1}}>{bx.expect}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div style={{display:'flex',justifyContent:'center',gap:'.7rem'}}>
+          <button onClick={restart}
+            style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',padding:'.65rem 1.8rem',borderRadius:10,border:'none',
+              background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer'}}>
+            Again
+          </button>
+          <button onClick={onBack}
+            style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',padding:'.65rem 1.8rem',borderRadius:10,border:'1px solid rgba(90,90,110,0.4)',
+              background:'rgba(30,30,40,0.7)',color:'rgba(180,180,200,0.6)',cursor:'pointer'}}>
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSectionLocator, onOddOneOut, onSituationQuotations, onAnswerJudge, onH2H, onSpeakerTags }) {
   const canvasRef = React.useRef(null);
   React.useEffect(()=>{
     if(window.BgMgr) window.BgMgr.setToolsMode(true);
@@ -8426,6 +9160,7 @@ function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSect
     { icon:'odd', name:'Odd One Out', desc:'Three from one chapter, one from another — spot the intruder', action: onOddOneOut },
     { icon:'🌱', name:'Situation Quotations', desc:'What was the unique start of each spoken word in John?', action: onSituationQuotations },
     { icon:'⚖️', name:'Answer Judge Material', desc:'Navigate John by chapter and verse — glowing context reader', action: onAnswerJudge },,
+    { icon:'🗣️', name:'Speaker Tags', desc:'Who said it — fill in the blanked speaker tag against the clock', action: onSpeakerTags },
     { icon:'⚔️', name:'Head to Head', desc:'Keyword Blitz, Sorting Race, or Stumped You! — pick your battle', action: onH2H },
   ];
   return (
@@ -8705,6 +9440,9 @@ function App({ onScore }){
   if(page === 'oddoneout'){
     return <OddOneOutPage onBack={()=>setPage('tools')} />;
   }
+  if(page === 'speakertags'){
+    return <SpeakerTagsPage onBack={()=>setPage('tools')} initialCustomVerses={customVerses} />;
+  }
   if(page === 'h2h'){
     return <HeadToHeadPage onBack={()=>setPage('tools')} initialCustomVerses={customVerses} />;
   }
@@ -8720,6 +9458,7 @@ function App({ onScore }){
       onSituationQuotations={()=>setPage('situationquotations')}
       onAnswerJudge={()=>setPage('answerjudge')}
       onH2H={()=>setPage('h2h')}
+      onSpeakerTags={()=>setPage('speakertags')}
     />;
   }
   if(page === 'keywords'){
@@ -16361,7 +17100,719 @@ function AnswerJudgeMaterialPage({ onBack }){
     </div>
   );
 }
-function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSectionLocator, onOddOneOut, onSituationQuotations, onAnswerJudge, onH2H }) {
+/* ═══════════ SPEAKER TAGS ═══════════════════════════════════════════════
+   A speaker tag is the narrative attribution beside a quotation:
+     Jesus said to them, "..."       -> "Jesus said to them"
+     "I don't know," he said.        -> "he said"
+     "My food," said Jesus, "is..."  -> "said Jesus"
+   Quote state is carried across verses within a chapter, so a verse that only
+   closes a quotation opened earlier is not mistaken for narrative.
+   ════════════════════════════════════════════════════════════════════════ */
+var ST_SPEECH = /\b(said|says|saying|replied|replies|answered|answers|asked|asks|asking|told|tells|declared|declares|cried|cries|shouted|shouts|spoke|exclaimed|insisted|urged|urges|responded|remarked|protested|objected|demanded|demands|inquired|testified|testifies|commanded|commands|instructed|warned|warns|rebuked|rebukes|promised|swore|confessed|denied|denies|admitted|agreed|muttered|grumbled|whispered|announced|proclaimed|begged|pleaded|greeted|sang|prophesied|complained|argued|questioned|interrupted|prayed|called out|calls out)\b/i;
+var ST_SUBORD = /\b(because|when|while|after|before|since|although|though|as soon as|if|unless)\b/ig;
+var ST_TRIMSET = ',.;:!?—–- ';
+
+function stTrim(s){
+  var a = 0, b = s.length;
+  while(a < b && ST_TRIMSET.indexOf(s.charAt(a)) >= 0) a++;
+  while(b > a && ST_TRIMSET.indexOf(s.charAt(b-1)) >= 0) b--;
+  return s.slice(a, b);
+}
+function stSpans(text, startInq){
+  var opens = {}, closes = {}, i;
+  for(i = 0; i < text.length; i++){
+    if(text.charAt(i) !== '"') continue;
+    var prev = i ? text.charAt(i-1) : ' ';
+    var nxt  = (i+1 < text.length) ? text.charAt(i+1) : ' ';
+    if('.!?,;\'’'.indexOf(prev) >= 0 && (nxt === ' ' || nxt === '\n')) closes[i] = 1;
+    else if(!(nxt === ' ' || nxt === '\n')) opens[i] = 1;
+    else closes[i] = 1;
+  }
+  var marks = [];
+  for(i = 0; i < text.length; i++){
+    if(opens[i]) marks.push([i, 'o']);
+    else if(closes[i]) marks.push([i, 'c']);
+  }
+  var out = [], pos = 0, inq = !!startInq;
+  for(i = 0; i < marks.length; i++){
+    var j = marks[i][0];
+    if(j > pos) out.push([inq ? 'quote' : 'narr', pos, j]);
+    inq = (marks[i][1] === 'o');
+    pos = j + 1;
+  }
+  if(pos < text.length) out.push([inq ? 'quote' : 'narr', pos, text.length]);
+  return { spans: out, inq: inq };
+}
+function stClause(raw){
+  var s = raw, parts = s.split(','), i;
+  for(i = parts.length - 1; i >= 0; i--){
+    var cand = parts.slice(i).join(',');
+    if(ST_SPEECH.test(cand)){ s = cand; break; }
+  }
+  var last = null, m;
+  ST_SUBORD.lastIndex = 0;
+  while((m = ST_SUBORD.exec(s)) !== null){
+    var end = m.index + m[0].length;
+    if(ST_SPEECH.test(s.slice(end))) last = end;
+  }
+  if(last !== null) s = s.slice(last);
+  return s;
+}
+function stTagsForChapter(verses){
+  var out = {}, inq = false, k;
+  for(k = 0; k < verses.length; k++){
+    var text = verses[k].t;
+    var r = stSpans(text, inq);
+    var found = [];
+    if(text.indexOf('"') >= 0){
+      for(var i = 0; i < r.spans.length; i++){
+        var sp = r.spans[i];
+        if(sp[0] !== 'narr') continue;
+        var raw = text.slice(sp[1], sp[2]);
+        if(!ST_SPEECH.test(raw)) continue;
+        var t = stTrim(stClause(raw));
+        if(!t) continue;
+        if(t.split(/\s+/).filter(Boolean).length > 12) continue;
+        var off = text.indexOf(t, sp[1]);
+        if(off < 0 || off + t.length > sp[2]) continue;
+        found.push([t, off, off + t.length]);
+      }
+    }
+    if(found.length) out[verses[k].v] = found;
+    inq = r.inq;
+  }
+  return out;
+}
+/* ── SITUATIONS MODE: quote extraction and unique jump points ─────────────
+   The quote of a verse is its quoted segments joined. Its unique point is the
+   shortest word-prefix no other quote in the WHOLE material shares — the same
+   rule the Situation Quotations tool uses. Uniqueness is resolved by counting
+   prefixes once across the corpus rather than comparing every pair.
+   ──────────────────────────────────────────────────────────────────────── */
+var ST_UNIQ_CAP = 30;   // Matt 7:25 / 7:27 stay identical for 16 words
+
+function stQuoteWords(text, segs){
+  /* Every word of the quote, in order, with where it ends in the verse. */
+  var out = [], i, m, re;
+  for(i = 0; i < segs.length; i++){
+    var a = segs[i][0], sub = text.slice(segs[i][0], segs[i][1]);
+    re = /\S+/g;
+    while((m = re.exec(sub)) !== null){
+      var nw = m[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+      if(!nw) continue;
+      out.push({ norm: nw, segIdx: i, end: a + m.index + m[0].length });
+    }
+  }
+  return out;
+}
+function stBuildQuoteIndex(){
+  var byRef = {}, corpus = [];
+  CHAPTERS_DATA.forEach(function(cd){
+    var inq = false;
+    cd.verses.forEach(function(v){
+      var r = stSpans(v.t, inq);
+      inq = r.inq;
+      var segs = [];
+      for(var i = 0; i < r.spans.length; i++){
+        var sp = r.spans[i];
+        if(sp[0] === 'quote' && v.t.slice(sp[1], sp[2]).trim()) segs.push([sp[1], sp[2]]);
+      }
+      if(!segs.length) return;
+      var words = stQuoteWords(v.t, segs);
+      if(!words.length) return;
+      var rec = { ch: cd.ch, v: v.v, segs: segs, words: words,
+                  norm: words.map(function(w){ return w.norm; }).join(' '), uniqueN: 0 };
+      byRef[cd.ch + '-' + v.v] = rec;
+      corpus.push(rec);
+    });
+  });
+  var cnt = {};
+  corpus.forEach(function(q){
+    var w = q.norm.split(' '), lim = Math.min(w.length, ST_UNIQ_CAP);
+    for(var L = 1; L <= lim; L++){
+      var p = w.slice(0, L).join(' ');
+      cnt[p] = (cnt[p] || 0) + 1;
+    }
+  });
+  corpus.forEach(function(q){
+    var w = q.norm.split(' '), lim = Math.min(w.length, ST_UNIQ_CAP);
+    for(var L = 1; L <= lim; L++){
+      if(cnt[w.slice(0, L).join(' ')] === 1){ q.uniqueN = L; break; }
+    }
+  });
+  return byRef;
+}
+/* Boxes for one verse. mode 'verse' blanks only the speaker tags; mode
+   'situations' also blanks the quote after its unique point. */
+function stBuildBoxes(text, tags, quote, mode){
+  var boxes = [], i;
+  for(i = 0; i < tags.length; i++){
+    boxes.push({ kind: 'tag', expect: tags[i][0], a: tags[i][1], b: tags[i][2] });
+  }
+  if(mode === 'situations'){
+    if(!quote || !quote.uniqueN) return null;          // never becomes unique
+    var cut = quote.words[quote.uniqueN - 1];
+    for(i = 0; i < quote.segs.length; i++){
+      var a = quote.segs[i][0], b = quote.segs[i][1];
+      if(i < cut.segIdx) continue;                      // wholly inside the shown prefix
+      var start = (i === cut.segIdx) ? cut.end : a;
+      var piece = text.slice(start, b);
+      if(!piece.replace(/[^a-zA-Z0-9]/g, '')) continue; // nothing left to type
+      boxes.push({ kind: 'quote', expect: piece.trim(), a: start, b: b });
+    }
+    if(!boxes.some(function(x){ return x.kind === 'quote'; })) return null;
+  }
+  boxes.sort(function(x, y){ return x.a - y.a; });
+  /* a tag can sit inside a quote span; drop any box swallowed by another */
+  var keep = [];
+  for(i = 0; i < boxes.length; i++){
+    var ok = true;
+    for(var j = 0; j < boxes.length; j++){
+      if(i !== j && boxes[j].a <= boxes[i].a && boxes[i].b <= boxes[j].b
+         && !(boxes[j].a === boxes[i].a && boxes[j].b === boxes[i].b && j > i)) { ok = false; break; }
+    }
+    if(ok) keep.push(boxes[i]);
+  }
+  return keep.length ? keep : null;
+}
+/* ── Pastel rainbow waves ───────────────────────────────────────────────── */
+function useSpeakerTagsCanvas(canvasRef){
+  React.useEffect(function(){
+    var c = canvasRef.current;
+    if(!c) return;
+    var ctx = c.getContext('2d');
+    var W = c.width = window.innerWidth, H = c.height = window.innerHeight;
+    var bands = [
+      'rgba(255,170,190,0.46)', 'rgba(255,200,160,0.44)', 'rgba(252,240,160,0.42)',
+      'rgba(176,232,186,0.42)', 'rgba(162,210,245,0.44)', 'rgba(196,180,245,0.46)'
+    ];
+    var raf, t = 0;
+    function draw(){
+      raf = requestAnimationFrame(draw);
+      t += 0.0042;
+      var g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, '#fbf5ff');
+      g.addColorStop(0.5, '#f4f8ff');
+      g.addColorStop(1, '#eef9f6');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+      for(var i = 0; i < bands.length; i++){
+        var amp = H * 0.05 + i * 7;
+        var base = H * (0.22 + i * 0.112);
+        var ph = t * (0.55 + i * 0.16) + i * 0.95;
+        ctx.beginPath();
+        ctx.moveTo(0, H);
+        for(var x = 0; x <= W; x += 12){
+          var y = base
+            + Math.sin(ph + x * 0.0040) * amp
+            + Math.sin(ph * 0.7 + x * 0.0011) * amp * 0.45;
+          if(x === 0) ctx.lineTo(0, y); else ctx.lineTo(x, y);
+        }
+        ctx.lineTo(W, H);
+        ctx.closePath();
+        ctx.fillStyle = bands[i];
+        ctx.fill();
+      }
+    }
+    draw();
+    function onResize(){ W = c.width = window.innerWidth; H = c.height = window.innerHeight; }
+    window.addEventListener('resize', onResize);
+    return function(){ cancelAnimationFrame(raf); window.removeEventListener('resize', onResize); };
+  }, [canvasRef]);
+}
+const ST_SEL_KEY = 'wardify_st_sel_v1';
+function stSaveSel(obj){ try{ localStorage.setItem(ST_SEL_KEY, JSON.stringify(obj)); }catch(e){} }
+function stLoadSel(){ try{ const r = localStorage.getItem(ST_SEL_KEY); return r?JSON.parse(r):null; }catch(e){ return null; } }
+
+function SpeakerTagsPage({ onBack, initialCustomVerses }){
+  const canvasRef = React.useRef(null);
+  useSpeakerTagsCanvas(canvasRef);
+  React.useEffect(()=>{ if(window.BgMgr) window.BgMgr.setToolsMode(true); return()=>{ if(window.BgMgr) window.BgMgr.setToolsMode(false); }; },[]);
+  const allChapters = CHAPTERS_DATA.map(c=>c.ch);
+  const saved = React.useMemo(()=>stLoadSel(),[]);
+  // ── Setup state ──
+  const [phase, setPhase] = React.useState('setup');
+  const [mode, setMode] = React.useState(saved?.mode||'verse');
+  const [selMode, setSelMode] = React.useState(saved?.selMode||'chapter');
+  const [selChs, setSelChs] = React.useState(()=>new Set(saved?.selChs||[]));
+  const [sChIdx, setSChIdx] = React.useState(saved?.sChIdx??0);
+  const [sV, setSV] = React.useState(saved?.sV??1);
+  const [eChIdx, setEChIdx] = React.useState(saved?.eChIdx??0);
+  const [eV, setEV] = React.useState(saved?.eV??CHAPTERS_DATA[0].verses.length);
+  const [saveFlash, setSaveFlash] = React.useState(false);
+  const [inlineOpenChs, setInlineOpenChs] = React.useState(new Set());
+  const [inlinePicked, setInlinePicked] = React.useState(()=>{
+    if(saved?.inlinePicked) return new Set(saved.inlinePicked);
+    if(initialCustomVerses) return new Set(initialCustomVerses.map(v=>`${v.ch}-${v.v}`));
+    return new Set();
+  });
+  // ── Game state ──
+  const [pool, setPool] = React.useState([]);
+  const [qIdx, setQIdx] = React.useState(0);
+  const [vals, setVals] = React.useState([]);
+  const [locked, setLocked] = React.useState(false);
+  const [wasTimeout, setWasTimeout] = React.useState(false);
+  const [history, setHistory] = React.useState([]);
+  // Placeholder only; startQuiz/advance replace this with the verse's own
+  // budget (10s + 1.5s per word). Kept positive so an early tick can't
+  // register as a timeout.
+  const [timeLeft, setTimeLeft] = React.useState(20);
+  const timerRef = React.useRef(null);
+
+  // Tags come from the WHOLE chapter so the in-quote state carried between
+  // verses stays right; unique points come from the WHOLE material.
+  const stTagIndex = React.useMemo(()=>{
+    const idx = {};
+    CHAPTERS_DATA.forEach(cd=>{
+      const t = stTagsForChapter(cd.verses);
+      Object.keys(t).forEach(vn=>{ idx[cd.ch+'-'+vn] = t[vn]; });
+    });
+    return idx;
+  },[]);
+  const stQuoteIndex = React.useMemo(()=>stBuildQuoteIndex(),[]);
+
+  React.useEffect(()=>{
+    if(phase!=='playing' || locked) return;
+    if(timeLeft<=0){ lockIn(true); return; }
+    timerRef.current = setTimeout(()=>setTimeLeft(t=>t-1),1000);
+    return()=>clearTimeout(timerRef.current);
+  },[phase,timeLeft,locked]);
+
+  function toggleInlineCh(ch){
+    setInlineOpenChs(prev=>{
+      const n = new Set(prev);
+      if(n.has(ch)){ n.delete(ch); } else { if(n.size>=2){ n.delete([...n][0]); } n.add(ch); }
+      return n;
+    });
+  }
+  function toggleInlineVerse(ch,v){
+    const key = `${ch}-${v}`;
+    setInlinePicked(prev=>{ const n=new Set(prev); n.has(key)?n.delete(key):n.add(key); return n; });
+  }
+  function inlineChHasPicked(ch){ return CHAPTERS_DATA.find(c=>c.ch===ch)?.verses.some(v=>inlinePicked.has(`${ch}-${v.v}`)); }
+  function saveSelection(){
+    stSaveSel({ mode, selMode, selChs:[...selChs], sChIdx, sV, eChIdx, eV, inlinePicked:[...inlinePicked] });
+    setSaveFlash(true); setTimeout(()=>setSaveFlash(false),1800);
+  }
+  function getVersePool(){
+    if(selMode==='chapter'){
+      const verses=[];
+      [...selChs].forEach(ch=>{ const cd=CHAPTERS_DATA.find(c=>c.ch===ch); if(cd) cd.verses.forEach(v=>verses.push({ch,v:v.v,t:v.t})); });
+      return verses;
+    }
+    if(selMode==='custom'){
+      const verses=[];
+      CHAPTERS_DATA.forEach(cd=>cd.verses.forEach(v=>{ if(inlinePicked.has(`${cd.ch}-${v.v}`)) verses.push({ch:cd.ch,v:v.v,t:v.t}); }));
+      return verses;
+    }
+    const sk=vkey(CHAPTERS_DATA[sChIdx].ch,sV), ek=vkey(CHAPTERS_DATA[eChIdx].ch,eV);
+    const verses=[];
+    CHAPTERS_DATA.forEach(cd=>cd.verses.forEach(v=>{ const k=vkey(cd.ch,v.v); if(k>=sk&&k<=ek) verses.push({ch:cd.ch,v:v.v,t:v.t}); }));
+    return verses;
+  }
+  /* Only ever the speaker-tag verses; in situations mode, only those whose
+     quote also has a unique point with something left to type. */
+  function getItems(m){
+    const out = [];
+    getVersePool().forEach(v=>{
+      const key = v.ch+'-'+v.v;
+      const tags = stTagIndex[key];
+      if(!tags || !tags.length) return;
+      const boxes = stBuildBoxes(v.t, tags, stQuoteIndex[key], m);
+      if(!boxes) return;
+      // 10s on the clock, plus 1.5s for every word that has to be typed
+      const words = boxes.reduce((a,b)=>a+b.expect.trim().split(/\s+/).filter(Boolean).length,0);
+      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(10+1.5*words),
+                 uniqueN: (stQuoteIndex[key]&&stQuoteIndex[key].uniqueN)||0 });
+    });
+    return out;
+  }
+  function startQuiz(){
+    const items = getItems(mode);
+    if(items.length<1) return;
+    const shuffled = items.slice().sort(()=>Math.random()-.5);
+    setPool(shuffled); setQIdx(0);
+    setVals(new Array(shuffled[0].boxes.length).fill(''));
+    setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(shuffled[0].secs);
+    setPhase('playing');
+  }
+  function lockIn(viaTimeout){
+    if(locked) return;
+    clearTimeout(timerRef.current);
+    const cur = pool[qIdx];
+    const marks = cur.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect));
+    setLocked(true); setWasTimeout(!!viaTimeout);
+    setHistory(h=>[...h,{ ch:cur.ch, v:cur.v, boxes:cur.boxes.map(b=>({kind:b.kind,expect:b.expect})),
+      given:vals.slice(), marks, timedOut:!!viaTimeout }]);
+  }
+  function advance(){
+    const next = qIdx+1;
+    if(next>=pool.length){ setPhase('results'); return; }
+    setQIdx(next);
+    setVals(new Array(pool[next].boxes.length).fill(''));
+    setLocked(false); setWasTimeout(false); setTimeLeft(pool[next].secs);
+  }
+  function restart(){
+    clearTimeout(timerRef.current);
+    setPhase('setup'); setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(20);
+  }
+  function tally(h){
+    return { c: h.reduce((a,x)=>a+x.marks.filter(Boolean).length,0),
+             t: h.reduce((a,x)=>a+x.marks.length,0) };
+  }
+  React.useEffect(()=>{
+    if(phase!=='results') return;
+    if(window.wardifyLogScore && window.wardifyLogScore.speakerTags){
+      const s = tally(history);
+      window.wardifyLogScore.speakerTags(s.c, s.t);
+    }
+  },[phase]);
+  React.useEffect(()=>{
+    if(phase!=='playing' || !window.wardifyActivity) return;
+    window.wardifyActivity.set(function(){
+      if(window.wardifyLogScore && window.wardifyLogScore.speakerTags && history.length>0){
+        const s = tally(history);
+        window.wardifyLogScore.speakerTags(s.c, s.t, 'tab-closed');
+      }
+    });
+    return function(){ if(window.wardifyActivity) window.wardifyActivity.set(null); };
+  },[phase, history]);
+
+  const dc = {background:'rgba(22,22,28,0.90)',border:'1px solid rgba(90,90,110,0.4)',borderRadius:14,backdropFilter:'blur(8px)'};
+  const lbl = {fontFamily:'Cinzel,serif',fontSize:'.6rem',letterSpacing:'.12em',color:'rgba(200,200,220,0.45)',marginBottom:'.7rem'};
+
+  /* ─── SETUP ─── */
+  if(phase==='setup'){
+    const items = getItems(mode);
+    const boxCount = items.reduce((a,x)=>a+x.boxes.length,0);
+    const enough = items.length>=1;
+    return (
+      <div style={{position:'relative',minHeight:'100vh'}}>
+        <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+        <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+          <div style={{position:'fixed',top:'1.1rem',left:'1rem',zIndex:60,display:'flex',gap:'.6rem'}}>
+            <button className="kq-nav-btn" onClick={onBack}>← Back</button>
+          </div>
+          <div style={{paddingTop:'3.5rem',textAlign:'center',marginBottom:'1.6rem'}}>
+            <div style={{fontFamily:'Cinzel,serif',fontSize:'1.55rem',letterSpacing:'.08em',color:'#2a2440',marginBottom:'.3rem',textShadow:'0 1px 10px rgba(255,255,255,0.6)'}}>Speaker Tags</div>
+            <div style={{fontStyle:'italic',fontSize:'.88rem',color:'#4a4466',textShadow:'0 1px 8px rgba(255,255,255,0.7)'}}>Who said it — fill the blank before the clock runs out</div>
+          </div>
+          {/* Mode */}
+          <div style={{...dc,padding:'1.1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>MODE</div>
+            <div style={{display:'flex',gap:'1rem',justifyContent:'center',flexWrap:'wrap'}}>
+              {[['verse','Full Verse'],['situations','Situations']].map(([val,label])=>{
+                const on=mode===val;
+                return <button key={val} onClick={()=>setMode(val)}
+                  style={{fontFamily:'Cinzel,serif',fontSize:'.82rem',padding:'.7rem 1.4rem',minWidth:'165px',borderRadius:9,
+                    border:`1px solid ${on?'rgba(160,120,255,0.65)':'rgba(90,90,110,0.35)'}`,
+                    background:on?'rgba(120,80,220,0.22)':'rgba(25,25,35,0.6)',
+                    color:on?'#c4a8ff':'rgba(180,180,200,0.5)',cursor:'pointer',transition:'all .15s',lineHeight:1.5}}>
+                  {label}
+                </button>;
+              })}
+            </div>
+            <div style={{textAlign:'center',marginTop:'.55rem',fontStyle:'italic',fontSize:'.73rem',color:'rgba(170,170,195,0.55)'}}>
+              {mode==='verse'
+                ? 'The whole verse, with only the speaker tag blanked'
+                : 'Only the quote’s unique jump point is shown — fill in the rest of the quote and the tag'}
+            </div>
+          </div>
+          {/* Passage selection */}
+          <div style={{...dc,padding:'1.1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>PASSAGE SELECTION</div>
+            <div style={{display:'flex',gap:'.5rem',justifyContent:'center',marginBottom:'1rem',flexWrap:'wrap'}}>
+              {['chapter','range','custom'].map(m=>{
+                const on=selMode===m;
+                return <button key={m} onClick={()=>setSelMode(m)} style={{fontFamily:'Cinzel,serif',fontSize:'.74rem',padding:'.5rem 1rem',borderRadius:8,border:`1px solid ${on?'rgba(160,120,255,0.7)':'rgba(100,100,130,0.35)'}`,background:on?'rgba(120,80,220,0.22)':'rgba(30,30,40,0.6)',color:on?'#c4a8ff':'rgba(180,180,200,0.5)',cursor:'pointer',transition:'all .15s'}}>
+                  {m==='chapter'?'Chapter(s)':m==='range'?'Passage Range':'Custom Verses'}
+                </button>;
+              })}
+            </div>
+            {selMode==='chapter' && (
+              <>
+                <div style={{display:'flex',flexWrap:'wrap',gap:'.4rem',justifyContent:'center',marginBottom:'.5rem'}}>
+                  {allChapters.map(ch=>{
+                    const on=selChs.has(ch);
+                    return <button key={ch} onClick={()=>setSelChs(p=>{const n=new Set(p);n.has(ch)?n.delete(ch):n.add(ch);return n;})}
+                      style={{fontFamily:'Cinzel,serif',fontSize:'.72rem',width:'2.6rem',height:'2.6rem',borderRadius:7,border:`1px solid ${on?'rgba(160,120,255,0.6)':'rgba(90,90,110,0.35)'}`,background:on?'rgba(120,80,220,0.2)':'rgba(25,25,35,0.7)',color:on?'#c4a8ff':'rgba(160,160,180,0.45)',cursor:'pointer',transition:'all .15s'}}>
+                      {ch}</button>;
+                  })}
+                </div>
+                <div style={{display:'flex',gap:'.5rem',justifyContent:'center'}}>
+                  <button onClick={()=>setSelChs(new Set(allChapters))} style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',padding:'.2rem .65rem',borderRadius:6,border:'1px solid rgba(90,90,110,0.35)',background:'rgba(30,30,40,0.6)',color:'rgba(180,180,200,0.5)',cursor:'pointer'}}>All</button>
+                  <button onClick={()=>setSelChs(new Set())} style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',padding:'.2rem .65rem',borderRadius:6,border:'1px solid rgba(90,90,110,0.35)',background:'rgba(30,30,40,0.6)',color:'rgba(180,180,200,0.5)',cursor:'pointer'}}>None</button>
+                </div>
+              </>
+            )}
+            {selMode==='range' && (
+              <div style={{display:'flex',gap:'.55rem',justifyContent:'center',alignItems:'center',flexWrap:'wrap'}}>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>FROM</span>
+                <select className="rsel" value={sChIdx} onChange={e=>{const i=+e.target.value;setSChIdx(i);setSV(1);}}>
+                  {CHAPTERS_DATA.map((c,i)=><option key={i} value={i}>Ch.{c.ch}</option>)}
+                </select>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>v.</span>
+                <select className="rsel" value={sV} onChange={e=>setSV(+e.target.value)}>
+                  {CHAPTERS_DATA[sChIdx].verses.map(vr=><option key={vr.v} value={vr.v}>{vr.v}</option>)}
+                </select>
+                <span style={{color:'rgba(140,140,160,0.5)'}}>—</span>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>TO</span>
+                <select className="rsel" value={eChIdx} onChange={e=>{const i=+e.target.value;setEChIdx(i);setEV(CHAPTERS_DATA[i].verses.length);}}>
+                  {CHAPTERS_DATA.map((c,i)=><option key={i} value={i}>Ch.{c.ch}</option>)}
+                </select>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>v.</span>
+                <select className="rsel" value={eV} onChange={e=>setEV(+e.target.value)}>
+                  {CHAPTERS_DATA[eChIdx].verses.map(vr=><option key={vr.v} value={vr.v}>{vr.v}</option>)}
+                </select>
+              </div>
+            )}
+            {selMode==='custom' && (
+              <div>
+                <div style={{display:'flex',flexWrap:'wrap',gap:'.4rem',justifyContent:'center',marginBottom:'.6rem'}}>
+                  {allChapters.map(ch=>{
+                    const isOpen=inlineOpenChs.has(ch);
+                    const hasPicked=inlineChHasPicked(ch);
+                    return <button key={ch} onClick={()=>toggleInlineCh(ch)}
+                      style={{fontFamily:'Cinzel,serif',fontSize:'.72rem',width:'2.6rem',height:'2.6rem',borderRadius:7,position:'relative',
+                        border:`1px solid ${isOpen?'rgba(160,120,255,0.7)':hasPicked?'rgba(100,220,140,0.5)':'rgba(90,90,110,0.35)'}`,
+                        background:isOpen?'rgba(120,80,220,0.2)':hasPicked?'rgba(80,180,100,0.1)':'rgba(25,25,35,0.7)',
+                        color:isOpen?'#c4a8ff':hasPicked?'#80e098':'rgba(160,160,180,0.45)',cursor:'pointer',transition:'all .15s'}}>
+                      {ch}</button>;
+                  })}
+                </div>
+                {[...inlineOpenChs].map(ch=>{
+                  const cd=CHAPTERS_DATA.find(c=>c.ch===ch);
+                  if(!cd) return null;
+                  return (
+                    <div key={ch} style={{marginBottom:'.6rem'}}>
+                      <div style={{fontFamily:'Cinzel,serif',fontSize:'.66rem',color:'rgba(180,180,200,0.5)',marginBottom:'.3rem'}}>Chapter {ch}</div>
+                      <div style={{display:'flex',flexWrap:'wrap',gap:'.3rem'}}>
+                        {cd.verses.map(v=>{
+                          const on=inlinePicked.has(`${ch}-${v.v}`);
+                          const usable=!!stBuildBoxes(v.t, stTagIndex[ch+'-'+v.v]||[], stQuoteIndex[ch+'-'+v.v], mode);
+                          return <button key={v.v} onClick={()=>toggleInlineVerse(ch,v.v)} title={v.t.slice(0,60)+'…'}
+                            style={{fontFamily:'Cinzel,serif',fontSize:'.65rem',padding:'.25rem .55rem',borderRadius:7,
+                              border:`1px solid ${on?'rgba(100,220,140,0.5)':'rgba(90,90,110,0.3)'}`,
+                              background:on?'rgba(80,180,100,0.15)':'rgba(25,25,35,0.6)',
+                              color:on?'#80e098':usable?'rgba(200,170,255,0.65)':'rgba(150,150,170,0.32)',cursor:'pointer',transition:'all .12s'}}>
+                            {v.v}</button>;
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+                {inlineOpenChs.size===0 && (
+                  <div style={{textAlign:'center',fontStyle:'italic',fontSize:'.8rem',color:'rgba(160,160,180,0.4)',marginTop:'.3rem'}}>
+                    Tap a chapter number to pick verses — purple numbers work in this mode
+                  </div>
+                )}
+                <div style={{textAlign:'center',marginTop:'.5rem',fontSize:'.75rem',fontFamily:'Cinzel,serif',color:'rgba(160,160,180,0.45)'}}>
+                  {inlinePicked.size} verse{inlinePicked.size!==1?'s':''} selected
+                </div>
+              </div>
+            )}
+            <div style={{textAlign:'center',marginTop:'.75rem',fontFamily:'Cinzel,serif',fontSize:'.65rem',color:enough?'rgba(160,160,180,0.5)':'rgba(220,100,80,0.7)'}}>
+              {items.length} verse{items.length!==1?'s':''} · {boxCount} box{boxCount!==1?'es':''} to fill
+              {!enough?' · nothing to quiz on':''}
+            </div>
+          </div>
+          <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>HOW IT WORKS</div>
+            <div style={{fontSize:'.84rem',color:'rgba(190,190,210,0.75)',lineHeight:1.65}}>
+              {mode==='verse'
+                ? <>Each verse appears with its speaker tag blanked out. Type the missing tag — the whole thing goes in one box, however many words it is.</>
+                : <>Only the unique jump point of the quote is shown — the shortest opening no other quote in the material shares. Fill in the rest of the quote <em>and</em> the speaker tag. A tag sitting mid-quote splits the remainder into two boxes.</>}
+              {' '}The clock is 10 seconds plus 1.5 seconds for every word you have to type,
+              so it scales with the verse. Every box you get right is worth{' '}
+              <strong style={{color:'#c4a8ff'}}>1 point</strong>.
+            </div>
+          </div>
+          <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:'.7rem',marginTop:'1.1rem'}}>
+            <button onClick={saveSelection}
+              style={{fontFamily:'Cinzel,serif',fontSize:'.75rem',padding:'.45rem 1.4rem',borderRadius:8,border:'1px solid rgba(90,90,110,0.4)',background:'rgba(30,30,40,0.7)',color:saveFlash?'#80e098':'rgba(180,180,200,0.55)',cursor:'pointer',transition:'all .2s'}}>
+              {saveFlash?'✓ Saved!':'Save Selection'}
+            </button>
+            <button onClick={startQuiz} disabled={!enough}
+              style={{fontFamily:'Cinzel,serif',fontSize:'.9rem',letterSpacing:'.06em',padding:'.75rem 2.4rem',borderRadius:10,border:'none',
+                background:enough?'linear-gradient(135deg,#8844cc,#5522aa)':'rgba(60,60,80,0.4)',
+                color:enough?'#f0e8ff':'rgba(140,140,160,0.4)',cursor:enough?'pointer':'default',
+                boxShadow:enough?'0 4px 22px rgba(120,60,200,0.35)':'none',transition:'all .2s'}}>
+              Start Drill
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ─── PLAYING ─── */
+  if(phase==='playing'){
+    const current = pool[qIdx];
+    const marksNow = locked ? current.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect)) : null;
+    const sofar = tally(history);
+    const urgent = timeLeft<=5;
+    const segs = [];
+    let last = 0;
+    current.boxes.forEach((bx,i)=>{
+      if(bx.a>last) segs.push(<span key={'s'+i}>{current.t.slice(last,bx.a)}</span>);
+      const ok = marksNow ? marksNow[i] : null;
+      const bg = ok===true?'rgba(80,200,120,.16)':ok===false?'rgba(220,80,80,.16)':'rgba(40,40,55,0.88)';
+      const bd = ok===true?'#50c878':ok===false?'#e05555':'rgba(160,120,255,0.55)';
+      if(bx.kind==='quote'){
+        segs.push(
+          <textarea key={'b'+i} value={vals[i]||''} disabled={locked} rows={2}
+            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            placeholder="…the rest of the quote"
+            style={{display:'block',width:'100%',boxSizing:'border-box',margin:'.45rem 0',
+              fontFamily:"'Crimson Pro',serif",fontSize:'1rem',lineHeight:1.5,padding:'.4rem .6rem',
+              borderRadius:8,resize:'vertical',background:bg,border:`1px solid ${bd}`,color:'#f0ecff',outline:'none'}}/>
+        );
+      } else {
+        segs.push(
+          <input key={'b'+i} value={vals[i]||''} disabled={locked}
+            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); lockIn(false); } }}
+            placeholder="speaker tag"
+            style={{display:'inline-block',minWidth:'9rem',
+              width:`${Math.max(9,Math.min(22,bx.expect.length*0.62))}rem`,
+              fontFamily:"'Crimson Pro',serif",fontSize:'1rem',padding:'.15rem .5rem',margin:'0 .15rem',
+              borderRadius:6,verticalAlign:'baseline',background:bg,border:`1px solid ${bd}`,
+              color:'#f0ecff',outline:'none'}}/>
+        );
+      }
+      last = bx.b;
+    });
+    if(last<current.t.length) segs.push(<span key="end">{current.t.slice(last)}</span>);
+    return (
+      <div style={{position:'relative',minHeight:'100vh'}}>
+        <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+        <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+          <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',paddingTop:'.5rem',marginBottom:'1rem'}}>
+            <button className="kq-nav-btn" onClick={()=>{
+              if(window.wardifyLogScore&&window.wardifyLogScore.speakerTags&&history.length>0){
+                const s=tally(history); window.wardifyLogScore.speakerTags(s.c,s.t);
+              }
+              restart();
+            }}>✕ Exit</button>
+            <div style={{display:'flex',alignItems:'center',gap:'.7rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#4a4466'}}>{qIdx+1}/{pool.length}</span>
+              <div style={{background:'rgba(255,255,255,0.5)',borderRadius:20,height:4,width:80,overflow:'hidden'}}>
+                <div style={{height:'100%',background:'#8844cc',width:`${((qIdx+1)/pool.length)*100}%`,transition:'width .3s',borderRadius:20}}/>
+              </div>
+            </div>
+            <div style={{display:'flex',gap:'.4rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#1d7a3a'}}>{sofar.c}✓</span>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#a32626'}}>{sofar.t-sofar.c}✗</span>
+            </div>
+          </div>
+          <div style={{marginBottom:'.8rem'}}>
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'.3rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.62rem',color:'#4a4466'}}>
+                {current.ch}:{current.v} · {current.secs}s allowed{mode==='situations'?` · unique at ${current.uniqueN} word${current.uniqueN!==1?'s':''}`:''}
+              </span>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.8rem',color:locked?'#6a6480':urgent?'#c0392b':'#5b3aa8'}}>
+                {locked?'—':timeLeft+'s'}
+              </span>
+            </div>
+            <div style={{background:'rgba(255,255,255,0.5)',borderRadius:20,height:5,overflow:'hidden'}}>
+              <div style={{height:'100%',background:urgent?'#e05555':'#8844cc',width:`${Math.max(0,(timeLeft/Math.max(1,current.secs))*100)}%`,transition:'width .9s linear',borderRadius:20}}/>
+            </div>
+          </div>
+          <div style={{...dc,padding:'1.4rem 1.4rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={{fontSize:'1.06rem',lineHeight:2.2,color:'#e8e8f0'}}>{segs}</div>
+          </div>
+          {locked && (
+            <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'.8rem'}}>
+              <div style={lbl}>{wasTimeout?'TIME — THE ANSWERS WERE':'THE ANSWERS WERE'}</div>
+              {current.boxes.map((bx,i)=>(
+                <div key={i} style={{display:'flex',gap:'.6rem',alignItems:'baseline',marginBottom:'.4rem'}}>
+                  <span style={{color:marksNow[i]?'#44cc66':'#cc4444',fontSize:'.95rem'}}>{marksNow[i]?'✓':'✗'}</span>
+                  <span style={{fontFamily:'Cinzel,serif',fontSize:'.58rem',letterSpacing:'.1em',color:'rgba(170,150,230,0.7)',minWidth:'3.1rem'}}>
+                    {bx.kind==='quote'?'QUOTE':'TAG'}
+                  </span>
+                  <span style={{fontSize:'1rem',color:'#e8e8f0',flex:1}}>{bx.expect}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div style={{display:'flex',justifyContent:'center',gap:'.7rem'}}>
+            {!locked && (
+              <button onClick={()=>lockIn(false)}
+                style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',letterSpacing:'.05em',padding:'.65rem 2rem',borderRadius:10,border:'none',
+                  background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer',boxShadow:'0 4px 18px rgba(120,60,200,0.3)'}}>
+                Check
+              </button>
+            )}
+            {locked && (
+              <button onClick={advance}
+                style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',letterSpacing:'.05em',padding:'.65rem 2rem',borderRadius:10,border:'none',
+                  background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer',boxShadow:'0 4px 18px rgba(120,60,200,0.3)'}}>
+                {qIdx+1>=pool.length?'See Results':'Next →'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ─── RESULTS ─── */
+  const s = tally(history);
+  const pct = s.t>0?Math.round((s.c/s.t)*100):0;
+  return (
+    <div style={{position:'relative',minHeight:'100vh'}}>
+      <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+      <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+        <div style={{position:'fixed',top:'1.1rem',left:'1rem',zIndex:60}}>
+          <button className="kq-nav-btn" onClick={onBack}>← Back</button>
+        </div>
+        <div style={{paddingTop:'3.5rem',textAlign:'center',marginBottom:'1.4rem'}}>
+          <div style={{fontFamily:'Cinzel,serif',fontSize:'1.5rem',letterSpacing:'.08em',color:'#2a2440',textShadow:'0 1px 10px rgba(255,255,255,0.65)'}}>
+            Speaker Tags{mode==='situations'?' · Situations':''}
+          </div>
+          <div style={{fontSize:'2.6rem',color:'#5b3aa8',marginTop:'.5rem',textShadow:'0 1px 10px rgba(255,255,255,0.6)'}}>
+            {s.c}<span style={{fontSize:'1.2rem',color:'#4a4466'}}> / {s.t}</span>
+          </div>
+          <div style={{fontFamily:'Cinzel,serif',fontSize:'.78rem',color:'#4a4466',marginTop:'.2rem'}}>
+            {pct}% · {s.c} point{s.c!==1?'s':''} earned
+          </div>
+        </div>
+        <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'1rem',maxHeight:'46vh',overflowY:'auto'}}>
+          <div style={lbl}>EVERY BOX</div>
+          {history.map((h,i)=>(
+            <div key={i} style={{marginBottom:'.5rem',paddingBottom:'.45rem',borderBottom:'1px solid rgba(90,90,110,0.2)'}}>
+              <div style={{fontFamily:'Cinzel,serif',fontSize:'.62rem',color:'rgba(180,180,200,0.42)'}}>
+                {h.ch}:{h.v}{h.timedOut?' · timed out':''}
+              </div>
+              {h.boxes.map((bx,j)=>(
+                <div key={j} style={{display:'flex',gap:'.5rem',alignItems:'baseline'}}>
+                  <span style={{color:h.marks[j]?'#44cc66':'#cc4444',fontSize:'.85rem'}}>{h.marks[j]?'✓':'✗'}</span>
+                  <span style={{fontFamily:'Cinzel,serif',fontSize:'.55rem',letterSpacing:'.1em',color:'rgba(170,150,230,0.65)',minWidth:'2.9rem'}}>
+                    {bx.kind==='quote'?'QUOTE':'TAG'}
+                  </span>
+                  <span style={{fontSize:'.95rem',color:'#e8e8f0',flex:1}}>{bx.expect}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div style={{display:'flex',justifyContent:'center',gap:'.7rem'}}>
+          <button onClick={restart}
+            style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',padding:'.65rem 1.8rem',borderRadius:10,border:'none',
+              background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer'}}>
+            Again
+          </button>
+          <button onClick={onBack}
+            style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',padding:'.65rem 1.8rem',borderRadius:10,border:'1px solid rgba(90,90,110,0.4)',
+              background:'rgba(30,30,40,0.7)',color:'rgba(180,180,200,0.6)',cursor:'pointer'}}>
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSectionLocator, onOddOneOut, onSituationQuotations, onAnswerJudge, onH2H, onSpeakerTags }) {
   const canvasRef = React.useRef(null);
   React.useEffect(()=>{
     if(window.BgMgr) window.BgMgr.setToolsMode(true);
@@ -16454,6 +17905,7 @@ function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSect
     { icon:'odd', name:'Odd One Out', desc:'Three from one chapter, one from another — spot the intruder', action: onOddOneOut },
     { icon:'🌱', name:'Situation Quotations', desc:'What was the unique start of each spoken word in Acts?', action: onSituationQuotations },
     { icon:'⚖️', name:'Answer Judge Material', desc:'Navigate Acts by chapter and verse — glowing context reader', action: onAnswerJudge },,
+    { icon:'🗣️', name:'Speaker Tags', desc:'Who said it — fill in the blanked speaker tag against the clock', action: onSpeakerTags },
     { icon:'⚔️', name:'Head to Head', desc:'Keyword Blitz, Sorting Race, or Stumped You! — pick your battle', action: onH2H },
   ];
   return (
@@ -16733,6 +18185,9 @@ function App({ onScore }){
   if(page === 'oddoneout'){
     return <OddOneOutPage onBack={()=>setPage('tools')} />;
   }
+  if(page === 'speakertags'){
+    return <SpeakerTagsPage onBack={()=>setPage('tools')} initialCustomVerses={customVerses} />;
+  }
   if(page === 'h2h'){
     return <HeadToHeadPage onBack={()=>setPage('tools')} initialCustomVerses={customVerses} />;
   }
@@ -16748,6 +18203,7 @@ function App({ onScore }){
       onSituationQuotations={()=>setPage('situationquotations')}
       onAnswerJudge={()=>setPage('answerjudge')}
       onH2H={()=>setPage('h2h')}
+      onSpeakerTags={()=>setPage('speakertags')}
     />;
   }
   if(page === 'keywords'){
@@ -25414,7 +26870,719 @@ function AnswerJudgeMaterialPage({ onBack }){
     </div>
   );
 }
-function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSectionLocator, onOddOneOut, onSituationQuotations, onAnswerJudge, onH2H }) {
+/* ═══════════ SPEAKER TAGS ═══════════════════════════════════════════════
+   A speaker tag is the narrative attribution beside a quotation:
+     Jesus said to them, "..."       -> "Jesus said to them"
+     "I don't know," he said.        -> "he said"
+     "My food," said Jesus, "is..."  -> "said Jesus"
+   Quote state is carried across verses within a chapter, so a verse that only
+   closes a quotation opened earlier is not mistaken for narrative.
+   ════════════════════════════════════════════════════════════════════════ */
+var ST_SPEECH = /\b(said|says|saying|replied|replies|answered|answers|asked|asks|asking|told|tells|declared|declares|cried|cries|shouted|shouts|spoke|exclaimed|insisted|urged|urges|responded|remarked|protested|objected|demanded|demands|inquired|testified|testifies|commanded|commands|instructed|warned|warns|rebuked|rebukes|promised|swore|confessed|denied|denies|admitted|agreed|muttered|grumbled|whispered|announced|proclaimed|begged|pleaded|greeted|sang|prophesied|complained|argued|questioned|interrupted|prayed|called out|calls out)\b/i;
+var ST_SUBORD = /\b(because|when|while|after|before|since|although|though|as soon as|if|unless)\b/ig;
+var ST_TRIMSET = ',.;:!?—–- ';
+
+function stTrim(s){
+  var a = 0, b = s.length;
+  while(a < b && ST_TRIMSET.indexOf(s.charAt(a)) >= 0) a++;
+  while(b > a && ST_TRIMSET.indexOf(s.charAt(b-1)) >= 0) b--;
+  return s.slice(a, b);
+}
+function stSpans(text, startInq){
+  var opens = {}, closes = {}, i;
+  for(i = 0; i < text.length; i++){
+    if(text.charAt(i) !== '"') continue;
+    var prev = i ? text.charAt(i-1) : ' ';
+    var nxt  = (i+1 < text.length) ? text.charAt(i+1) : ' ';
+    if('.!?,;\'’'.indexOf(prev) >= 0 && (nxt === ' ' || nxt === '\n')) closes[i] = 1;
+    else if(!(nxt === ' ' || nxt === '\n')) opens[i] = 1;
+    else closes[i] = 1;
+  }
+  var marks = [];
+  for(i = 0; i < text.length; i++){
+    if(opens[i]) marks.push([i, 'o']);
+    else if(closes[i]) marks.push([i, 'c']);
+  }
+  var out = [], pos = 0, inq = !!startInq;
+  for(i = 0; i < marks.length; i++){
+    var j = marks[i][0];
+    if(j > pos) out.push([inq ? 'quote' : 'narr', pos, j]);
+    inq = (marks[i][1] === 'o');
+    pos = j + 1;
+  }
+  if(pos < text.length) out.push([inq ? 'quote' : 'narr', pos, text.length]);
+  return { spans: out, inq: inq };
+}
+function stClause(raw){
+  var s = raw, parts = s.split(','), i;
+  for(i = parts.length - 1; i >= 0; i--){
+    var cand = parts.slice(i).join(',');
+    if(ST_SPEECH.test(cand)){ s = cand; break; }
+  }
+  var last = null, m;
+  ST_SUBORD.lastIndex = 0;
+  while((m = ST_SUBORD.exec(s)) !== null){
+    var end = m.index + m[0].length;
+    if(ST_SPEECH.test(s.slice(end))) last = end;
+  }
+  if(last !== null) s = s.slice(last);
+  return s;
+}
+function stTagsForChapter(verses){
+  var out = {}, inq = false, k;
+  for(k = 0; k < verses.length; k++){
+    var text = verses[k].t;
+    var r = stSpans(text, inq);
+    var found = [];
+    if(text.indexOf('"') >= 0){
+      for(var i = 0; i < r.spans.length; i++){
+        var sp = r.spans[i];
+        if(sp[0] !== 'narr') continue;
+        var raw = text.slice(sp[1], sp[2]);
+        if(!ST_SPEECH.test(raw)) continue;
+        var t = stTrim(stClause(raw));
+        if(!t) continue;
+        if(t.split(/\s+/).filter(Boolean).length > 12) continue;
+        var off = text.indexOf(t, sp[1]);
+        if(off < 0 || off + t.length > sp[2]) continue;
+        found.push([t, off, off + t.length]);
+      }
+    }
+    if(found.length) out[verses[k].v] = found;
+    inq = r.inq;
+  }
+  return out;
+}
+/* ── SITUATIONS MODE: quote extraction and unique jump points ─────────────
+   The quote of a verse is its quoted segments joined. Its unique point is the
+   shortest word-prefix no other quote in the WHOLE material shares — the same
+   rule the Situation Quotations tool uses. Uniqueness is resolved by counting
+   prefixes once across the corpus rather than comparing every pair.
+   ──────────────────────────────────────────────────────────────────────── */
+var ST_UNIQ_CAP = 30;   // Matt 7:25 / 7:27 stay identical for 16 words
+
+function stQuoteWords(text, segs){
+  /* Every word of the quote, in order, with where it ends in the verse. */
+  var out = [], i, m, re;
+  for(i = 0; i < segs.length; i++){
+    var a = segs[i][0], sub = text.slice(segs[i][0], segs[i][1]);
+    re = /\S+/g;
+    while((m = re.exec(sub)) !== null){
+      var nw = m[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+      if(!nw) continue;
+      out.push({ norm: nw, segIdx: i, end: a + m.index + m[0].length });
+    }
+  }
+  return out;
+}
+function stBuildQuoteIndex(){
+  var byRef = {}, corpus = [];
+  CHAPTERS_DATA.forEach(function(cd){
+    var inq = false;
+    cd.verses.forEach(function(v){
+      var r = stSpans(v.t, inq);
+      inq = r.inq;
+      var segs = [];
+      for(var i = 0; i < r.spans.length; i++){
+        var sp = r.spans[i];
+        if(sp[0] === 'quote' && v.t.slice(sp[1], sp[2]).trim()) segs.push([sp[1], sp[2]]);
+      }
+      if(!segs.length) return;
+      var words = stQuoteWords(v.t, segs);
+      if(!words.length) return;
+      var rec = { ch: cd.ch, v: v.v, segs: segs, words: words,
+                  norm: words.map(function(w){ return w.norm; }).join(' '), uniqueN: 0 };
+      byRef[cd.ch + '-' + v.v] = rec;
+      corpus.push(rec);
+    });
+  });
+  var cnt = {};
+  corpus.forEach(function(q){
+    var w = q.norm.split(' '), lim = Math.min(w.length, ST_UNIQ_CAP);
+    for(var L = 1; L <= lim; L++){
+      var p = w.slice(0, L).join(' ');
+      cnt[p] = (cnt[p] || 0) + 1;
+    }
+  });
+  corpus.forEach(function(q){
+    var w = q.norm.split(' '), lim = Math.min(w.length, ST_UNIQ_CAP);
+    for(var L = 1; L <= lim; L++){
+      if(cnt[w.slice(0, L).join(' ')] === 1){ q.uniqueN = L; break; }
+    }
+  });
+  return byRef;
+}
+/* Boxes for one verse. mode 'verse' blanks only the speaker tags; mode
+   'situations' also blanks the quote after its unique point. */
+function stBuildBoxes(text, tags, quote, mode){
+  var boxes = [], i;
+  for(i = 0; i < tags.length; i++){
+    boxes.push({ kind: 'tag', expect: tags[i][0], a: tags[i][1], b: tags[i][2] });
+  }
+  if(mode === 'situations'){
+    if(!quote || !quote.uniqueN) return null;          // never becomes unique
+    var cut = quote.words[quote.uniqueN - 1];
+    for(i = 0; i < quote.segs.length; i++){
+      var a = quote.segs[i][0], b = quote.segs[i][1];
+      if(i < cut.segIdx) continue;                      // wholly inside the shown prefix
+      var start = (i === cut.segIdx) ? cut.end : a;
+      var piece = text.slice(start, b);
+      if(!piece.replace(/[^a-zA-Z0-9]/g, '')) continue; // nothing left to type
+      boxes.push({ kind: 'quote', expect: piece.trim(), a: start, b: b });
+    }
+    if(!boxes.some(function(x){ return x.kind === 'quote'; })) return null;
+  }
+  boxes.sort(function(x, y){ return x.a - y.a; });
+  /* a tag can sit inside a quote span; drop any box swallowed by another */
+  var keep = [];
+  for(i = 0; i < boxes.length; i++){
+    var ok = true;
+    for(var j = 0; j < boxes.length; j++){
+      if(i !== j && boxes[j].a <= boxes[i].a && boxes[i].b <= boxes[j].b
+         && !(boxes[j].a === boxes[i].a && boxes[j].b === boxes[i].b && j > i)) { ok = false; break; }
+    }
+    if(ok) keep.push(boxes[i]);
+  }
+  return keep.length ? keep : null;
+}
+/* ── Pastel rainbow waves ───────────────────────────────────────────────── */
+function useSpeakerTagsCanvas(canvasRef){
+  React.useEffect(function(){
+    var c = canvasRef.current;
+    if(!c) return;
+    var ctx = c.getContext('2d');
+    var W = c.width = window.innerWidth, H = c.height = window.innerHeight;
+    var bands = [
+      'rgba(255,170,190,0.46)', 'rgba(255,200,160,0.44)', 'rgba(252,240,160,0.42)',
+      'rgba(176,232,186,0.42)', 'rgba(162,210,245,0.44)', 'rgba(196,180,245,0.46)'
+    ];
+    var raf, t = 0;
+    function draw(){
+      raf = requestAnimationFrame(draw);
+      t += 0.0042;
+      var g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, '#fbf5ff');
+      g.addColorStop(0.5, '#f4f8ff');
+      g.addColorStop(1, '#eef9f6');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+      for(var i = 0; i < bands.length; i++){
+        var amp = H * 0.05 + i * 7;
+        var base = H * (0.22 + i * 0.112);
+        var ph = t * (0.55 + i * 0.16) + i * 0.95;
+        ctx.beginPath();
+        ctx.moveTo(0, H);
+        for(var x = 0; x <= W; x += 12){
+          var y = base
+            + Math.sin(ph + x * 0.0040) * amp
+            + Math.sin(ph * 0.7 + x * 0.0011) * amp * 0.45;
+          if(x === 0) ctx.lineTo(0, y); else ctx.lineTo(x, y);
+        }
+        ctx.lineTo(W, H);
+        ctx.closePath();
+        ctx.fillStyle = bands[i];
+        ctx.fill();
+      }
+    }
+    draw();
+    function onResize(){ W = c.width = window.innerWidth; H = c.height = window.innerHeight; }
+    window.addEventListener('resize', onResize);
+    return function(){ cancelAnimationFrame(raf); window.removeEventListener('resize', onResize); };
+  }, [canvasRef]);
+}
+const ST_SEL_KEY = 'wardify_st_sel_v1';
+function stSaveSel(obj){ try{ localStorage.setItem(ST_SEL_KEY, JSON.stringify(obj)); }catch(e){} }
+function stLoadSel(){ try{ const r = localStorage.getItem(ST_SEL_KEY); return r?JSON.parse(r):null; }catch(e){ return null; } }
+
+function SpeakerTagsPage({ onBack, initialCustomVerses }){
+  const canvasRef = React.useRef(null);
+  useSpeakerTagsCanvas(canvasRef);
+  React.useEffect(()=>{ if(window.BgMgr) window.BgMgr.setToolsMode(true); return()=>{ if(window.BgMgr) window.BgMgr.setToolsMode(false); }; },[]);
+  const allChapters = CHAPTERS_DATA.map(c=>c.ch);
+  const saved = React.useMemo(()=>stLoadSel(),[]);
+  // ── Setup state ──
+  const [phase, setPhase] = React.useState('setup');
+  const [mode, setMode] = React.useState(saved?.mode||'verse');
+  const [selMode, setSelMode] = React.useState(saved?.selMode||'chapter');
+  const [selChs, setSelChs] = React.useState(()=>new Set(saved?.selChs||[]));
+  const [sChIdx, setSChIdx] = React.useState(saved?.sChIdx??0);
+  const [sV, setSV] = React.useState(saved?.sV??1);
+  const [eChIdx, setEChIdx] = React.useState(saved?.eChIdx??0);
+  const [eV, setEV] = React.useState(saved?.eV??CHAPTERS_DATA[0].verses.length);
+  const [saveFlash, setSaveFlash] = React.useState(false);
+  const [inlineOpenChs, setInlineOpenChs] = React.useState(new Set());
+  const [inlinePicked, setInlinePicked] = React.useState(()=>{
+    if(saved?.inlinePicked) return new Set(saved.inlinePicked);
+    if(initialCustomVerses) return new Set(initialCustomVerses.map(v=>`${v.ch}-${v.v}`));
+    return new Set();
+  });
+  // ── Game state ──
+  const [pool, setPool] = React.useState([]);
+  const [qIdx, setQIdx] = React.useState(0);
+  const [vals, setVals] = React.useState([]);
+  const [locked, setLocked] = React.useState(false);
+  const [wasTimeout, setWasTimeout] = React.useState(false);
+  const [history, setHistory] = React.useState([]);
+  // Placeholder only; startQuiz/advance replace this with the verse's own
+  // budget (10s + 1.5s per word). Kept positive so an early tick can't
+  // register as a timeout.
+  const [timeLeft, setTimeLeft] = React.useState(20);
+  const timerRef = React.useRef(null);
+
+  // Tags come from the WHOLE chapter so the in-quote state carried between
+  // verses stays right; unique points come from the WHOLE material.
+  const stTagIndex = React.useMemo(()=>{
+    const idx = {};
+    CHAPTERS_DATA.forEach(cd=>{
+      const t = stTagsForChapter(cd.verses);
+      Object.keys(t).forEach(vn=>{ idx[cd.ch+'-'+vn] = t[vn]; });
+    });
+    return idx;
+  },[]);
+  const stQuoteIndex = React.useMemo(()=>stBuildQuoteIndex(),[]);
+
+  React.useEffect(()=>{
+    if(phase!=='playing' || locked) return;
+    if(timeLeft<=0){ lockIn(true); return; }
+    timerRef.current = setTimeout(()=>setTimeLeft(t=>t-1),1000);
+    return()=>clearTimeout(timerRef.current);
+  },[phase,timeLeft,locked]);
+
+  function toggleInlineCh(ch){
+    setInlineOpenChs(prev=>{
+      const n = new Set(prev);
+      if(n.has(ch)){ n.delete(ch); } else { if(n.size>=2){ n.delete([...n][0]); } n.add(ch); }
+      return n;
+    });
+  }
+  function toggleInlineVerse(ch,v){
+    const key = `${ch}-${v}`;
+    setInlinePicked(prev=>{ const n=new Set(prev); n.has(key)?n.delete(key):n.add(key); return n; });
+  }
+  function inlineChHasPicked(ch){ return CHAPTERS_DATA.find(c=>c.ch===ch)?.verses.some(v=>inlinePicked.has(`${ch}-${v.v}`)); }
+  function saveSelection(){
+    stSaveSel({ mode, selMode, selChs:[...selChs], sChIdx, sV, eChIdx, eV, inlinePicked:[...inlinePicked] });
+    setSaveFlash(true); setTimeout(()=>setSaveFlash(false),1800);
+  }
+  function getVersePool(){
+    if(selMode==='chapter'){
+      const verses=[];
+      [...selChs].forEach(ch=>{ const cd=CHAPTERS_DATA.find(c=>c.ch===ch); if(cd) cd.verses.forEach(v=>verses.push({ch,v:v.v,t:v.t})); });
+      return verses;
+    }
+    if(selMode==='custom'){
+      const verses=[];
+      CHAPTERS_DATA.forEach(cd=>cd.verses.forEach(v=>{ if(inlinePicked.has(`${cd.ch}-${v.v}`)) verses.push({ch:cd.ch,v:v.v,t:v.t}); }));
+      return verses;
+    }
+    const sk=vkey(CHAPTERS_DATA[sChIdx].ch,sV), ek=vkey(CHAPTERS_DATA[eChIdx].ch,eV);
+    const verses=[];
+    CHAPTERS_DATA.forEach(cd=>cd.verses.forEach(v=>{ const k=vkey(cd.ch,v.v); if(k>=sk&&k<=ek) verses.push({ch:cd.ch,v:v.v,t:v.t}); }));
+    return verses;
+  }
+  /* Only ever the speaker-tag verses; in situations mode, only those whose
+     quote also has a unique point with something left to type. */
+  function getItems(m){
+    const out = [];
+    getVersePool().forEach(v=>{
+      const key = v.ch+'-'+v.v;
+      const tags = stTagIndex[key];
+      if(!tags || !tags.length) return;
+      const boxes = stBuildBoxes(v.t, tags, stQuoteIndex[key], m);
+      if(!boxes) return;
+      // 10s on the clock, plus 1.5s for every word that has to be typed
+      const words = boxes.reduce((a,b)=>a+b.expect.trim().split(/\s+/).filter(Boolean).length,0);
+      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(10+1.5*words),
+                 uniqueN: (stQuoteIndex[key]&&stQuoteIndex[key].uniqueN)||0 });
+    });
+    return out;
+  }
+  function startQuiz(){
+    const items = getItems(mode);
+    if(items.length<1) return;
+    const shuffled = items.slice().sort(()=>Math.random()-.5);
+    setPool(shuffled); setQIdx(0);
+    setVals(new Array(shuffled[0].boxes.length).fill(''));
+    setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(shuffled[0].secs);
+    setPhase('playing');
+  }
+  function lockIn(viaTimeout){
+    if(locked) return;
+    clearTimeout(timerRef.current);
+    const cur = pool[qIdx];
+    const marks = cur.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect));
+    setLocked(true); setWasTimeout(!!viaTimeout);
+    setHistory(h=>[...h,{ ch:cur.ch, v:cur.v, boxes:cur.boxes.map(b=>({kind:b.kind,expect:b.expect})),
+      given:vals.slice(), marks, timedOut:!!viaTimeout }]);
+  }
+  function advance(){
+    const next = qIdx+1;
+    if(next>=pool.length){ setPhase('results'); return; }
+    setQIdx(next);
+    setVals(new Array(pool[next].boxes.length).fill(''));
+    setLocked(false); setWasTimeout(false); setTimeLeft(pool[next].secs);
+  }
+  function restart(){
+    clearTimeout(timerRef.current);
+    setPhase('setup'); setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(20);
+  }
+  function tally(h){
+    return { c: h.reduce((a,x)=>a+x.marks.filter(Boolean).length,0),
+             t: h.reduce((a,x)=>a+x.marks.length,0) };
+  }
+  React.useEffect(()=>{
+    if(phase!=='results') return;
+    if(window.wardifyLogScore && window.wardifyLogScore.speakerTags){
+      const s = tally(history);
+      window.wardifyLogScore.speakerTags(s.c, s.t);
+    }
+  },[phase]);
+  React.useEffect(()=>{
+    if(phase!=='playing' || !window.wardifyActivity) return;
+    window.wardifyActivity.set(function(){
+      if(window.wardifyLogScore && window.wardifyLogScore.speakerTags && history.length>0){
+        const s = tally(history);
+        window.wardifyLogScore.speakerTags(s.c, s.t, 'tab-closed');
+      }
+    });
+    return function(){ if(window.wardifyActivity) window.wardifyActivity.set(null); };
+  },[phase, history]);
+
+  const dc = {background:'rgba(22,22,28,0.90)',border:'1px solid rgba(90,90,110,0.4)',borderRadius:14,backdropFilter:'blur(8px)'};
+  const lbl = {fontFamily:'Cinzel,serif',fontSize:'.6rem',letterSpacing:'.12em',color:'rgba(200,200,220,0.45)',marginBottom:'.7rem'};
+
+  /* ─── SETUP ─── */
+  if(phase==='setup'){
+    const items = getItems(mode);
+    const boxCount = items.reduce((a,x)=>a+x.boxes.length,0);
+    const enough = items.length>=1;
+    return (
+      <div style={{position:'relative',minHeight:'100vh'}}>
+        <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+        <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+          <div style={{position:'fixed',top:'1.1rem',left:'1rem',zIndex:60,display:'flex',gap:'.6rem'}}>
+            <button className="kq-nav-btn" onClick={onBack}>← Back</button>
+          </div>
+          <div style={{paddingTop:'3.5rem',textAlign:'center',marginBottom:'1.6rem'}}>
+            <div style={{fontFamily:'Cinzel,serif',fontSize:'1.55rem',letterSpacing:'.08em',color:'#2a2440',marginBottom:'.3rem',textShadow:'0 1px 10px rgba(255,255,255,0.6)'}}>Speaker Tags</div>
+            <div style={{fontStyle:'italic',fontSize:'.88rem',color:'#4a4466',textShadow:'0 1px 8px rgba(255,255,255,0.7)'}}>Who said it — fill the blank before the clock runs out</div>
+          </div>
+          {/* Mode */}
+          <div style={{...dc,padding:'1.1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>MODE</div>
+            <div style={{display:'flex',gap:'1rem',justifyContent:'center',flexWrap:'wrap'}}>
+              {[['verse','Full Verse'],['situations','Situations']].map(([val,label])=>{
+                const on=mode===val;
+                return <button key={val} onClick={()=>setMode(val)}
+                  style={{fontFamily:'Cinzel,serif',fontSize:'.82rem',padding:'.7rem 1.4rem',minWidth:'165px',borderRadius:9,
+                    border:`1px solid ${on?'rgba(160,120,255,0.65)':'rgba(90,90,110,0.35)'}`,
+                    background:on?'rgba(120,80,220,0.22)':'rgba(25,25,35,0.6)',
+                    color:on?'#c4a8ff':'rgba(180,180,200,0.5)',cursor:'pointer',transition:'all .15s',lineHeight:1.5}}>
+                  {label}
+                </button>;
+              })}
+            </div>
+            <div style={{textAlign:'center',marginTop:'.55rem',fontStyle:'italic',fontSize:'.73rem',color:'rgba(170,170,195,0.55)'}}>
+              {mode==='verse'
+                ? 'The whole verse, with only the speaker tag blanked'
+                : 'Only the quote’s unique jump point is shown — fill in the rest of the quote and the tag'}
+            </div>
+          </div>
+          {/* Passage selection */}
+          <div style={{...dc,padding:'1.1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>PASSAGE SELECTION</div>
+            <div style={{display:'flex',gap:'.5rem',justifyContent:'center',marginBottom:'1rem',flexWrap:'wrap'}}>
+              {['chapter','range','custom'].map(m=>{
+                const on=selMode===m;
+                return <button key={m} onClick={()=>setSelMode(m)} style={{fontFamily:'Cinzel,serif',fontSize:'.74rem',padding:'.5rem 1rem',borderRadius:8,border:`1px solid ${on?'rgba(160,120,255,0.7)':'rgba(100,100,130,0.35)'}`,background:on?'rgba(120,80,220,0.22)':'rgba(30,30,40,0.6)',color:on?'#c4a8ff':'rgba(180,180,200,0.5)',cursor:'pointer',transition:'all .15s'}}>
+                  {m==='chapter'?'Chapter(s)':m==='range'?'Passage Range':'Custom Verses'}
+                </button>;
+              })}
+            </div>
+            {selMode==='chapter' && (
+              <>
+                <div style={{display:'flex',flexWrap:'wrap',gap:'.4rem',justifyContent:'center',marginBottom:'.5rem'}}>
+                  {allChapters.map(ch=>{
+                    const on=selChs.has(ch);
+                    return <button key={ch} onClick={()=>setSelChs(p=>{const n=new Set(p);n.has(ch)?n.delete(ch):n.add(ch);return n;})}
+                      style={{fontFamily:'Cinzel,serif',fontSize:'.72rem',width:'2.6rem',height:'2.6rem',borderRadius:7,border:`1px solid ${on?'rgba(160,120,255,0.6)':'rgba(90,90,110,0.35)'}`,background:on?'rgba(120,80,220,0.2)':'rgba(25,25,35,0.7)',color:on?'#c4a8ff':'rgba(160,160,180,0.45)',cursor:'pointer',transition:'all .15s'}}>
+                      {ch}</button>;
+                  })}
+                </div>
+                <div style={{display:'flex',gap:'.5rem',justifyContent:'center'}}>
+                  <button onClick={()=>setSelChs(new Set(allChapters))} style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',padding:'.2rem .65rem',borderRadius:6,border:'1px solid rgba(90,90,110,0.35)',background:'rgba(30,30,40,0.6)',color:'rgba(180,180,200,0.5)',cursor:'pointer'}}>All</button>
+                  <button onClick={()=>setSelChs(new Set())} style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',padding:'.2rem .65rem',borderRadius:6,border:'1px solid rgba(90,90,110,0.35)',background:'rgba(30,30,40,0.6)',color:'rgba(180,180,200,0.5)',cursor:'pointer'}}>None</button>
+                </div>
+              </>
+            )}
+            {selMode==='range' && (
+              <div style={{display:'flex',gap:'.55rem',justifyContent:'center',alignItems:'center',flexWrap:'wrap'}}>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>FROM</span>
+                <select className="rsel" value={sChIdx} onChange={e=>{const i=+e.target.value;setSChIdx(i);setSV(1);}}>
+                  {CHAPTERS_DATA.map((c,i)=><option key={i} value={i}>Ch.{c.ch}</option>)}
+                </select>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>v.</span>
+                <select className="rsel" value={sV} onChange={e=>setSV(+e.target.value)}>
+                  {CHAPTERS_DATA[sChIdx].verses.map(vr=><option key={vr.v} value={vr.v}>{vr.v}</option>)}
+                </select>
+                <span style={{color:'rgba(140,140,160,0.5)'}}>—</span>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>TO</span>
+                <select className="rsel" value={eChIdx} onChange={e=>{const i=+e.target.value;setEChIdx(i);setEV(CHAPTERS_DATA[i].verses.length);}}>
+                  {CHAPTERS_DATA.map((c,i)=><option key={i} value={i}>Ch.{c.ch}</option>)}
+                </select>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>v.</span>
+                <select className="rsel" value={eV} onChange={e=>setEV(+e.target.value)}>
+                  {CHAPTERS_DATA[eChIdx].verses.map(vr=><option key={vr.v} value={vr.v}>{vr.v}</option>)}
+                </select>
+              </div>
+            )}
+            {selMode==='custom' && (
+              <div>
+                <div style={{display:'flex',flexWrap:'wrap',gap:'.4rem',justifyContent:'center',marginBottom:'.6rem'}}>
+                  {allChapters.map(ch=>{
+                    const isOpen=inlineOpenChs.has(ch);
+                    const hasPicked=inlineChHasPicked(ch);
+                    return <button key={ch} onClick={()=>toggleInlineCh(ch)}
+                      style={{fontFamily:'Cinzel,serif',fontSize:'.72rem',width:'2.6rem',height:'2.6rem',borderRadius:7,position:'relative',
+                        border:`1px solid ${isOpen?'rgba(160,120,255,0.7)':hasPicked?'rgba(100,220,140,0.5)':'rgba(90,90,110,0.35)'}`,
+                        background:isOpen?'rgba(120,80,220,0.2)':hasPicked?'rgba(80,180,100,0.1)':'rgba(25,25,35,0.7)',
+                        color:isOpen?'#c4a8ff':hasPicked?'#80e098':'rgba(160,160,180,0.45)',cursor:'pointer',transition:'all .15s'}}>
+                      {ch}</button>;
+                  })}
+                </div>
+                {[...inlineOpenChs].map(ch=>{
+                  const cd=CHAPTERS_DATA.find(c=>c.ch===ch);
+                  if(!cd) return null;
+                  return (
+                    <div key={ch} style={{marginBottom:'.6rem'}}>
+                      <div style={{fontFamily:'Cinzel,serif',fontSize:'.66rem',color:'rgba(180,180,200,0.5)',marginBottom:'.3rem'}}>Chapter {ch}</div>
+                      <div style={{display:'flex',flexWrap:'wrap',gap:'.3rem'}}>
+                        {cd.verses.map(v=>{
+                          const on=inlinePicked.has(`${ch}-${v.v}`);
+                          const usable=!!stBuildBoxes(v.t, stTagIndex[ch+'-'+v.v]||[], stQuoteIndex[ch+'-'+v.v], mode);
+                          return <button key={v.v} onClick={()=>toggleInlineVerse(ch,v.v)} title={v.t.slice(0,60)+'…'}
+                            style={{fontFamily:'Cinzel,serif',fontSize:'.65rem',padding:'.25rem .55rem',borderRadius:7,
+                              border:`1px solid ${on?'rgba(100,220,140,0.5)':'rgba(90,90,110,0.3)'}`,
+                              background:on?'rgba(80,180,100,0.15)':'rgba(25,25,35,0.6)',
+                              color:on?'#80e098':usable?'rgba(200,170,255,0.65)':'rgba(150,150,170,0.32)',cursor:'pointer',transition:'all .12s'}}>
+                            {v.v}</button>;
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+                {inlineOpenChs.size===0 && (
+                  <div style={{textAlign:'center',fontStyle:'italic',fontSize:'.8rem',color:'rgba(160,160,180,0.4)',marginTop:'.3rem'}}>
+                    Tap a chapter number to pick verses — purple numbers work in this mode
+                  </div>
+                )}
+                <div style={{textAlign:'center',marginTop:'.5rem',fontSize:'.75rem',fontFamily:'Cinzel,serif',color:'rgba(160,160,180,0.45)'}}>
+                  {inlinePicked.size} verse{inlinePicked.size!==1?'s':''} selected
+                </div>
+              </div>
+            )}
+            <div style={{textAlign:'center',marginTop:'.75rem',fontFamily:'Cinzel,serif',fontSize:'.65rem',color:enough?'rgba(160,160,180,0.5)':'rgba(220,100,80,0.7)'}}>
+              {items.length} verse{items.length!==1?'s':''} · {boxCount} box{boxCount!==1?'es':''} to fill
+              {!enough?' · nothing to quiz on':''}
+            </div>
+          </div>
+          <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>HOW IT WORKS</div>
+            <div style={{fontSize:'.84rem',color:'rgba(190,190,210,0.75)',lineHeight:1.65}}>
+              {mode==='verse'
+                ? <>Each verse appears with its speaker tag blanked out. Type the missing tag — the whole thing goes in one box, however many words it is.</>
+                : <>Only the unique jump point of the quote is shown — the shortest opening no other quote in the material shares. Fill in the rest of the quote <em>and</em> the speaker tag. A tag sitting mid-quote splits the remainder into two boxes.</>}
+              {' '}The clock is 10 seconds plus 1.5 seconds for every word you have to type,
+              so it scales with the verse. Every box you get right is worth{' '}
+              <strong style={{color:'#c4a8ff'}}>1 point</strong>.
+            </div>
+          </div>
+          <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:'.7rem',marginTop:'1.1rem'}}>
+            <button onClick={saveSelection}
+              style={{fontFamily:'Cinzel,serif',fontSize:'.75rem',padding:'.45rem 1.4rem',borderRadius:8,border:'1px solid rgba(90,90,110,0.4)',background:'rgba(30,30,40,0.7)',color:saveFlash?'#80e098':'rgba(180,180,200,0.55)',cursor:'pointer',transition:'all .2s'}}>
+              {saveFlash?'✓ Saved!':'Save Selection'}
+            </button>
+            <button onClick={startQuiz} disabled={!enough}
+              style={{fontFamily:'Cinzel,serif',fontSize:'.9rem',letterSpacing:'.06em',padding:'.75rem 2.4rem',borderRadius:10,border:'none',
+                background:enough?'linear-gradient(135deg,#8844cc,#5522aa)':'rgba(60,60,80,0.4)',
+                color:enough?'#f0e8ff':'rgba(140,140,160,0.4)',cursor:enough?'pointer':'default',
+                boxShadow:enough?'0 4px 22px rgba(120,60,200,0.35)':'none',transition:'all .2s'}}>
+              Start Drill
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ─── PLAYING ─── */
+  if(phase==='playing'){
+    const current = pool[qIdx];
+    const marksNow = locked ? current.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect)) : null;
+    const sofar = tally(history);
+    const urgent = timeLeft<=5;
+    const segs = [];
+    let last = 0;
+    current.boxes.forEach((bx,i)=>{
+      if(bx.a>last) segs.push(<span key={'s'+i}>{current.t.slice(last,bx.a)}</span>);
+      const ok = marksNow ? marksNow[i] : null;
+      const bg = ok===true?'rgba(80,200,120,.16)':ok===false?'rgba(220,80,80,.16)':'rgba(40,40,55,0.88)';
+      const bd = ok===true?'#50c878':ok===false?'#e05555':'rgba(160,120,255,0.55)';
+      if(bx.kind==='quote'){
+        segs.push(
+          <textarea key={'b'+i} value={vals[i]||''} disabled={locked} rows={2}
+            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            placeholder="…the rest of the quote"
+            style={{display:'block',width:'100%',boxSizing:'border-box',margin:'.45rem 0',
+              fontFamily:"'Crimson Pro',serif",fontSize:'1rem',lineHeight:1.5,padding:'.4rem .6rem',
+              borderRadius:8,resize:'vertical',background:bg,border:`1px solid ${bd}`,color:'#f0ecff',outline:'none'}}/>
+        );
+      } else {
+        segs.push(
+          <input key={'b'+i} value={vals[i]||''} disabled={locked}
+            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); lockIn(false); } }}
+            placeholder="speaker tag"
+            style={{display:'inline-block',minWidth:'9rem',
+              width:`${Math.max(9,Math.min(22,bx.expect.length*0.62))}rem`,
+              fontFamily:"'Crimson Pro',serif",fontSize:'1rem',padding:'.15rem .5rem',margin:'0 .15rem',
+              borderRadius:6,verticalAlign:'baseline',background:bg,border:`1px solid ${bd}`,
+              color:'#f0ecff',outline:'none'}}/>
+        );
+      }
+      last = bx.b;
+    });
+    if(last<current.t.length) segs.push(<span key="end">{current.t.slice(last)}</span>);
+    return (
+      <div style={{position:'relative',minHeight:'100vh'}}>
+        <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+        <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+          <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',paddingTop:'.5rem',marginBottom:'1rem'}}>
+            <button className="kq-nav-btn" onClick={()=>{
+              if(window.wardifyLogScore&&window.wardifyLogScore.speakerTags&&history.length>0){
+                const s=tally(history); window.wardifyLogScore.speakerTags(s.c,s.t);
+              }
+              restart();
+            }}>✕ Exit</button>
+            <div style={{display:'flex',alignItems:'center',gap:'.7rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#4a4466'}}>{qIdx+1}/{pool.length}</span>
+              <div style={{background:'rgba(255,255,255,0.5)',borderRadius:20,height:4,width:80,overflow:'hidden'}}>
+                <div style={{height:'100%',background:'#8844cc',width:`${((qIdx+1)/pool.length)*100}%`,transition:'width .3s',borderRadius:20}}/>
+              </div>
+            </div>
+            <div style={{display:'flex',gap:'.4rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#1d7a3a'}}>{sofar.c}✓</span>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#a32626'}}>{sofar.t-sofar.c}✗</span>
+            </div>
+          </div>
+          <div style={{marginBottom:'.8rem'}}>
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'.3rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.62rem',color:'#4a4466'}}>
+                {current.ch}:{current.v} · {current.secs}s allowed{mode==='situations'?` · unique at ${current.uniqueN} word${current.uniqueN!==1?'s':''}`:''}
+              </span>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.8rem',color:locked?'#6a6480':urgent?'#c0392b':'#5b3aa8'}}>
+                {locked?'—':timeLeft+'s'}
+              </span>
+            </div>
+            <div style={{background:'rgba(255,255,255,0.5)',borderRadius:20,height:5,overflow:'hidden'}}>
+              <div style={{height:'100%',background:urgent?'#e05555':'#8844cc',width:`${Math.max(0,(timeLeft/Math.max(1,current.secs))*100)}%`,transition:'width .9s linear',borderRadius:20}}/>
+            </div>
+          </div>
+          <div style={{...dc,padding:'1.4rem 1.4rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={{fontSize:'1.06rem',lineHeight:2.2,color:'#e8e8f0'}}>{segs}</div>
+          </div>
+          {locked && (
+            <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'.8rem'}}>
+              <div style={lbl}>{wasTimeout?'TIME — THE ANSWERS WERE':'THE ANSWERS WERE'}</div>
+              {current.boxes.map((bx,i)=>(
+                <div key={i} style={{display:'flex',gap:'.6rem',alignItems:'baseline',marginBottom:'.4rem'}}>
+                  <span style={{color:marksNow[i]?'#44cc66':'#cc4444',fontSize:'.95rem'}}>{marksNow[i]?'✓':'✗'}</span>
+                  <span style={{fontFamily:'Cinzel,serif',fontSize:'.58rem',letterSpacing:'.1em',color:'rgba(170,150,230,0.7)',minWidth:'3.1rem'}}>
+                    {bx.kind==='quote'?'QUOTE':'TAG'}
+                  </span>
+                  <span style={{fontSize:'1rem',color:'#e8e8f0',flex:1}}>{bx.expect}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div style={{display:'flex',justifyContent:'center',gap:'.7rem'}}>
+            {!locked && (
+              <button onClick={()=>lockIn(false)}
+                style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',letterSpacing:'.05em',padding:'.65rem 2rem',borderRadius:10,border:'none',
+                  background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer',boxShadow:'0 4px 18px rgba(120,60,200,0.3)'}}>
+                Check
+              </button>
+            )}
+            {locked && (
+              <button onClick={advance}
+                style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',letterSpacing:'.05em',padding:'.65rem 2rem',borderRadius:10,border:'none',
+                  background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer',boxShadow:'0 4px 18px rgba(120,60,200,0.3)'}}>
+                {qIdx+1>=pool.length?'See Results':'Next →'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ─── RESULTS ─── */
+  const s = tally(history);
+  const pct = s.t>0?Math.round((s.c/s.t)*100):0;
+  return (
+    <div style={{position:'relative',minHeight:'100vh'}}>
+      <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+      <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+        <div style={{position:'fixed',top:'1.1rem',left:'1rem',zIndex:60}}>
+          <button className="kq-nav-btn" onClick={onBack}>← Back</button>
+        </div>
+        <div style={{paddingTop:'3.5rem',textAlign:'center',marginBottom:'1.4rem'}}>
+          <div style={{fontFamily:'Cinzel,serif',fontSize:'1.5rem',letterSpacing:'.08em',color:'#2a2440',textShadow:'0 1px 10px rgba(255,255,255,0.65)'}}>
+            Speaker Tags{mode==='situations'?' · Situations':''}
+          </div>
+          <div style={{fontSize:'2.6rem',color:'#5b3aa8',marginTop:'.5rem',textShadow:'0 1px 10px rgba(255,255,255,0.6)'}}>
+            {s.c}<span style={{fontSize:'1.2rem',color:'#4a4466'}}> / {s.t}</span>
+          </div>
+          <div style={{fontFamily:'Cinzel,serif',fontSize:'.78rem',color:'#4a4466',marginTop:'.2rem'}}>
+            {pct}% · {s.c} point{s.c!==1?'s':''} earned
+          </div>
+        </div>
+        <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'1rem',maxHeight:'46vh',overflowY:'auto'}}>
+          <div style={lbl}>EVERY BOX</div>
+          {history.map((h,i)=>(
+            <div key={i} style={{marginBottom:'.5rem',paddingBottom:'.45rem',borderBottom:'1px solid rgba(90,90,110,0.2)'}}>
+              <div style={{fontFamily:'Cinzel,serif',fontSize:'.62rem',color:'rgba(180,180,200,0.42)'}}>
+                {h.ch}:{h.v}{h.timedOut?' · timed out':''}
+              </div>
+              {h.boxes.map((bx,j)=>(
+                <div key={j} style={{display:'flex',gap:'.5rem',alignItems:'baseline'}}>
+                  <span style={{color:h.marks[j]?'#44cc66':'#cc4444',fontSize:'.85rem'}}>{h.marks[j]?'✓':'✗'}</span>
+                  <span style={{fontFamily:'Cinzel,serif',fontSize:'.55rem',letterSpacing:'.1em',color:'rgba(170,150,230,0.65)',minWidth:'2.9rem'}}>
+                    {bx.kind==='quote'?'QUOTE':'TAG'}
+                  </span>
+                  <span style={{fontSize:'.95rem',color:'#e8e8f0',flex:1}}>{bx.expect}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div style={{display:'flex',justifyContent:'center',gap:'.7rem'}}>
+          <button onClick={restart}
+            style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',padding:'.65rem 1.8rem',borderRadius:10,border:'none',
+              background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer'}}>
+            Again
+          </button>
+          <button onClick={onBack}
+            style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',padding:'.65rem 1.8rem',borderRadius:10,border:'1px solid rgba(90,90,110,0.4)',
+              background:'rgba(30,30,40,0.7)',color:'rgba(180,180,200,0.6)',cursor:'pointer'}}>
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSectionLocator, onOddOneOut, onSituationQuotations, onAnswerJudge, onH2H, onSpeakerTags }) {
   const canvasRef = React.useRef(null);
   React.useEffect(()=>{
     if(window.BgMgr) window.BgMgr.setToolsMode(true);
@@ -25507,6 +27675,7 @@ function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSect
     { icon:'odd', name:'Odd One Out', desc:'Three from one chapter, one from another — spot the intruder', action: onOddOneOut },
     { icon:'🌱', name:'Situation Quotations', desc:'What was the unique start of each spoken word in Matthew?', action: onSituationQuotations },
     { icon:'⚖️', name:'Answer Judge Material', desc:'Navigate Matthew by chapter and verse — glowing context reader', action: onAnswerJudge },,
+    { icon:'🗣️', name:'Speaker Tags', desc:'Who said it — fill in the blanked speaker tag against the clock', action: onSpeakerTags },
     { icon:'⚔️', name:'Head to Head', desc:'Keyword Blitz, Sorting Race, or Stumped You! — pick your battle', action: onH2H },
   ];
   return (
@@ -25786,6 +27955,9 @@ function App({ onScore }){
   if(page === 'oddoneout'){
     return <OddOneOutPage onBack={()=>setPage('tools')} />;
   }
+  if(page === 'speakertags'){
+    return <SpeakerTagsPage onBack={()=>setPage('tools')} initialCustomVerses={customVerses} />;
+  }
   if(page === 'h2h'){
     return <HeadToHeadPage onBack={()=>setPage('tools')} initialCustomVerses={customVerses} />;
   }
@@ -25801,6 +27973,7 @@ function App({ onScore }){
       onSituationQuotations={()=>setPage('situationquotations')}
       onAnswerJudge={()=>setPage('answerjudge')}
       onH2H={()=>setPage('h2h')}
+      onSpeakerTags={()=>setPage('speakertags')}
     />;
   }
   if(page === 'keywords'){
@@ -32661,7 +34834,719 @@ function AnswerJudgeMaterialPage({ onBack }){
     </div>
   );
 }
-function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSectionLocator, onOddOneOut, onSituationQuotations, onAnswerJudge, onH2H }) {
+/* ═══════════ SPEAKER TAGS ═══════════════════════════════════════════════
+   A speaker tag is the narrative attribution beside a quotation:
+     Jesus said to them, "..."       -> "Jesus said to them"
+     "I don't know," he said.        -> "he said"
+     "My food," said Jesus, "is..."  -> "said Jesus"
+   Quote state is carried across verses within a chapter, so a verse that only
+   closes a quotation opened earlier is not mistaken for narrative.
+   ════════════════════════════════════════════════════════════════════════ */
+var ST_SPEECH = /\b(said|says|saying|replied|replies|answered|answers|asked|asks|asking|told|tells|declared|declares|cried|cries|shouted|shouts|spoke|exclaimed|insisted|urged|urges|responded|remarked|protested|objected|demanded|demands|inquired|testified|testifies|commanded|commands|instructed|warned|warns|rebuked|rebukes|promised|swore|confessed|denied|denies|admitted|agreed|muttered|grumbled|whispered|announced|proclaimed|begged|pleaded|greeted|sang|prophesied|complained|argued|questioned|interrupted|prayed|called out|calls out)\b/i;
+var ST_SUBORD = /\b(because|when|while|after|before|since|although|though|as soon as|if|unless)\b/ig;
+var ST_TRIMSET = ',.;:!?—–- ';
+
+function stTrim(s){
+  var a = 0, b = s.length;
+  while(a < b && ST_TRIMSET.indexOf(s.charAt(a)) >= 0) a++;
+  while(b > a && ST_TRIMSET.indexOf(s.charAt(b-1)) >= 0) b--;
+  return s.slice(a, b);
+}
+function stSpans(text, startInq){
+  var opens = {}, closes = {}, i;
+  for(i = 0; i < text.length; i++){
+    if(text.charAt(i) !== '"') continue;
+    var prev = i ? text.charAt(i-1) : ' ';
+    var nxt  = (i+1 < text.length) ? text.charAt(i+1) : ' ';
+    if('.!?,;\'’'.indexOf(prev) >= 0 && (nxt === ' ' || nxt === '\n')) closes[i] = 1;
+    else if(!(nxt === ' ' || nxt === '\n')) opens[i] = 1;
+    else closes[i] = 1;
+  }
+  var marks = [];
+  for(i = 0; i < text.length; i++){
+    if(opens[i]) marks.push([i, 'o']);
+    else if(closes[i]) marks.push([i, 'c']);
+  }
+  var out = [], pos = 0, inq = !!startInq;
+  for(i = 0; i < marks.length; i++){
+    var j = marks[i][0];
+    if(j > pos) out.push([inq ? 'quote' : 'narr', pos, j]);
+    inq = (marks[i][1] === 'o');
+    pos = j + 1;
+  }
+  if(pos < text.length) out.push([inq ? 'quote' : 'narr', pos, text.length]);
+  return { spans: out, inq: inq };
+}
+function stClause(raw){
+  var s = raw, parts = s.split(','), i;
+  for(i = parts.length - 1; i >= 0; i--){
+    var cand = parts.slice(i).join(',');
+    if(ST_SPEECH.test(cand)){ s = cand; break; }
+  }
+  var last = null, m;
+  ST_SUBORD.lastIndex = 0;
+  while((m = ST_SUBORD.exec(s)) !== null){
+    var end = m.index + m[0].length;
+    if(ST_SPEECH.test(s.slice(end))) last = end;
+  }
+  if(last !== null) s = s.slice(last);
+  return s;
+}
+function stTagsForChapter(verses){
+  var out = {}, inq = false, k;
+  for(k = 0; k < verses.length; k++){
+    var text = verses[k].t;
+    var r = stSpans(text, inq);
+    var found = [];
+    if(text.indexOf('"') >= 0){
+      for(var i = 0; i < r.spans.length; i++){
+        var sp = r.spans[i];
+        if(sp[0] !== 'narr') continue;
+        var raw = text.slice(sp[1], sp[2]);
+        if(!ST_SPEECH.test(raw)) continue;
+        var t = stTrim(stClause(raw));
+        if(!t) continue;
+        if(t.split(/\s+/).filter(Boolean).length > 12) continue;
+        var off = text.indexOf(t, sp[1]);
+        if(off < 0 || off + t.length > sp[2]) continue;
+        found.push([t, off, off + t.length]);
+      }
+    }
+    if(found.length) out[verses[k].v] = found;
+    inq = r.inq;
+  }
+  return out;
+}
+/* ── SITUATIONS MODE: quote extraction and unique jump points ─────────────
+   The quote of a verse is its quoted segments joined. Its unique point is the
+   shortest word-prefix no other quote in the WHOLE material shares — the same
+   rule the Situation Quotations tool uses. Uniqueness is resolved by counting
+   prefixes once across the corpus rather than comparing every pair.
+   ──────────────────────────────────────────────────────────────────────── */
+var ST_UNIQ_CAP = 30;   // Matt 7:25 / 7:27 stay identical for 16 words
+
+function stQuoteWords(text, segs){
+  /* Every word of the quote, in order, with where it ends in the verse. */
+  var out = [], i, m, re;
+  for(i = 0; i < segs.length; i++){
+    var a = segs[i][0], sub = text.slice(segs[i][0], segs[i][1]);
+    re = /\S+/g;
+    while((m = re.exec(sub)) !== null){
+      var nw = m[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+      if(!nw) continue;
+      out.push({ norm: nw, segIdx: i, end: a + m.index + m[0].length });
+    }
+  }
+  return out;
+}
+function stBuildQuoteIndex(){
+  var byRef = {}, corpus = [];
+  CHAPTERS_DATA.forEach(function(cd){
+    var inq = false;
+    cd.verses.forEach(function(v){
+      var r = stSpans(v.t, inq);
+      inq = r.inq;
+      var segs = [];
+      for(var i = 0; i < r.spans.length; i++){
+        var sp = r.spans[i];
+        if(sp[0] === 'quote' && v.t.slice(sp[1], sp[2]).trim()) segs.push([sp[1], sp[2]]);
+      }
+      if(!segs.length) return;
+      var words = stQuoteWords(v.t, segs);
+      if(!words.length) return;
+      var rec = { ch: cd.ch, v: v.v, segs: segs, words: words,
+                  norm: words.map(function(w){ return w.norm; }).join(' '), uniqueN: 0 };
+      byRef[cd.ch + '-' + v.v] = rec;
+      corpus.push(rec);
+    });
+  });
+  var cnt = {};
+  corpus.forEach(function(q){
+    var w = q.norm.split(' '), lim = Math.min(w.length, ST_UNIQ_CAP);
+    for(var L = 1; L <= lim; L++){
+      var p = w.slice(0, L).join(' ');
+      cnt[p] = (cnt[p] || 0) + 1;
+    }
+  });
+  corpus.forEach(function(q){
+    var w = q.norm.split(' '), lim = Math.min(w.length, ST_UNIQ_CAP);
+    for(var L = 1; L <= lim; L++){
+      if(cnt[w.slice(0, L).join(' ')] === 1){ q.uniqueN = L; break; }
+    }
+  });
+  return byRef;
+}
+/* Boxes for one verse. mode 'verse' blanks only the speaker tags; mode
+   'situations' also blanks the quote after its unique point. */
+function stBuildBoxes(text, tags, quote, mode){
+  var boxes = [], i;
+  for(i = 0; i < tags.length; i++){
+    boxes.push({ kind: 'tag', expect: tags[i][0], a: tags[i][1], b: tags[i][2] });
+  }
+  if(mode === 'situations'){
+    if(!quote || !quote.uniqueN) return null;          // never becomes unique
+    var cut = quote.words[quote.uniqueN - 1];
+    for(i = 0; i < quote.segs.length; i++){
+      var a = quote.segs[i][0], b = quote.segs[i][1];
+      if(i < cut.segIdx) continue;                      // wholly inside the shown prefix
+      var start = (i === cut.segIdx) ? cut.end : a;
+      var piece = text.slice(start, b);
+      if(!piece.replace(/[^a-zA-Z0-9]/g, '')) continue; // nothing left to type
+      boxes.push({ kind: 'quote', expect: piece.trim(), a: start, b: b });
+    }
+    if(!boxes.some(function(x){ return x.kind === 'quote'; })) return null;
+  }
+  boxes.sort(function(x, y){ return x.a - y.a; });
+  /* a tag can sit inside a quote span; drop any box swallowed by another */
+  var keep = [];
+  for(i = 0; i < boxes.length; i++){
+    var ok = true;
+    for(var j = 0; j < boxes.length; j++){
+      if(i !== j && boxes[j].a <= boxes[i].a && boxes[i].b <= boxes[j].b
+         && !(boxes[j].a === boxes[i].a && boxes[j].b === boxes[i].b && j > i)) { ok = false; break; }
+    }
+    if(ok) keep.push(boxes[i]);
+  }
+  return keep.length ? keep : null;
+}
+/* ── Pastel rainbow waves ───────────────────────────────────────────────── */
+function useSpeakerTagsCanvas(canvasRef){
+  React.useEffect(function(){
+    var c = canvasRef.current;
+    if(!c) return;
+    var ctx = c.getContext('2d');
+    var W = c.width = window.innerWidth, H = c.height = window.innerHeight;
+    var bands = [
+      'rgba(255,170,190,0.46)', 'rgba(255,200,160,0.44)', 'rgba(252,240,160,0.42)',
+      'rgba(176,232,186,0.42)', 'rgba(162,210,245,0.44)', 'rgba(196,180,245,0.46)'
+    ];
+    var raf, t = 0;
+    function draw(){
+      raf = requestAnimationFrame(draw);
+      t += 0.0042;
+      var g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, '#fbf5ff');
+      g.addColorStop(0.5, '#f4f8ff');
+      g.addColorStop(1, '#eef9f6');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+      for(var i = 0; i < bands.length; i++){
+        var amp = H * 0.05 + i * 7;
+        var base = H * (0.22 + i * 0.112);
+        var ph = t * (0.55 + i * 0.16) + i * 0.95;
+        ctx.beginPath();
+        ctx.moveTo(0, H);
+        for(var x = 0; x <= W; x += 12){
+          var y = base
+            + Math.sin(ph + x * 0.0040) * amp
+            + Math.sin(ph * 0.7 + x * 0.0011) * amp * 0.45;
+          if(x === 0) ctx.lineTo(0, y); else ctx.lineTo(x, y);
+        }
+        ctx.lineTo(W, H);
+        ctx.closePath();
+        ctx.fillStyle = bands[i];
+        ctx.fill();
+      }
+    }
+    draw();
+    function onResize(){ W = c.width = window.innerWidth; H = c.height = window.innerHeight; }
+    window.addEventListener('resize', onResize);
+    return function(){ cancelAnimationFrame(raf); window.removeEventListener('resize', onResize); };
+  }, [canvasRef]);
+}
+const ST_SEL_KEY = 'wardify_st_sel_v1';
+function stSaveSel(obj){ try{ localStorage.setItem(ST_SEL_KEY, JSON.stringify(obj)); }catch(e){} }
+function stLoadSel(){ try{ const r = localStorage.getItem(ST_SEL_KEY); return r?JSON.parse(r):null; }catch(e){ return null; } }
+
+function SpeakerTagsPage({ onBack, initialCustomVerses }){
+  const canvasRef = React.useRef(null);
+  useSpeakerTagsCanvas(canvasRef);
+  React.useEffect(()=>{ if(window.BgMgr) window.BgMgr.setToolsMode(true); return()=>{ if(window.BgMgr) window.BgMgr.setToolsMode(false); }; },[]);
+  const allChapters = CHAPTERS_DATA.map(c=>c.ch);
+  const saved = React.useMemo(()=>stLoadSel(),[]);
+  // ── Setup state ──
+  const [phase, setPhase] = React.useState('setup');
+  const [mode, setMode] = React.useState(saved?.mode||'verse');
+  const [selMode, setSelMode] = React.useState(saved?.selMode||'chapter');
+  const [selChs, setSelChs] = React.useState(()=>new Set(saved?.selChs||[]));
+  const [sChIdx, setSChIdx] = React.useState(saved?.sChIdx??0);
+  const [sV, setSV] = React.useState(saved?.sV??1);
+  const [eChIdx, setEChIdx] = React.useState(saved?.eChIdx??0);
+  const [eV, setEV] = React.useState(saved?.eV??CHAPTERS_DATA[0].verses.length);
+  const [saveFlash, setSaveFlash] = React.useState(false);
+  const [inlineOpenChs, setInlineOpenChs] = React.useState(new Set());
+  const [inlinePicked, setInlinePicked] = React.useState(()=>{
+    if(saved?.inlinePicked) return new Set(saved.inlinePicked);
+    if(initialCustomVerses) return new Set(initialCustomVerses.map(v=>`${v.ch}-${v.v}`));
+    return new Set();
+  });
+  // ── Game state ──
+  const [pool, setPool] = React.useState([]);
+  const [qIdx, setQIdx] = React.useState(0);
+  const [vals, setVals] = React.useState([]);
+  const [locked, setLocked] = React.useState(false);
+  const [wasTimeout, setWasTimeout] = React.useState(false);
+  const [history, setHistory] = React.useState([]);
+  // Placeholder only; startQuiz/advance replace this with the verse's own
+  // budget (10s + 1.5s per word). Kept positive so an early tick can't
+  // register as a timeout.
+  const [timeLeft, setTimeLeft] = React.useState(20);
+  const timerRef = React.useRef(null);
+
+  // Tags come from the WHOLE chapter so the in-quote state carried between
+  // verses stays right; unique points come from the WHOLE material.
+  const stTagIndex = React.useMemo(()=>{
+    const idx = {};
+    CHAPTERS_DATA.forEach(cd=>{
+      const t = stTagsForChapter(cd.verses);
+      Object.keys(t).forEach(vn=>{ idx[cd.ch+'-'+vn] = t[vn]; });
+    });
+    return idx;
+  },[]);
+  const stQuoteIndex = React.useMemo(()=>stBuildQuoteIndex(),[]);
+
+  React.useEffect(()=>{
+    if(phase!=='playing' || locked) return;
+    if(timeLeft<=0){ lockIn(true); return; }
+    timerRef.current = setTimeout(()=>setTimeLeft(t=>t-1),1000);
+    return()=>clearTimeout(timerRef.current);
+  },[phase,timeLeft,locked]);
+
+  function toggleInlineCh(ch){
+    setInlineOpenChs(prev=>{
+      const n = new Set(prev);
+      if(n.has(ch)){ n.delete(ch); } else { if(n.size>=2){ n.delete([...n][0]); } n.add(ch); }
+      return n;
+    });
+  }
+  function toggleInlineVerse(ch,v){
+    const key = `${ch}-${v}`;
+    setInlinePicked(prev=>{ const n=new Set(prev); n.has(key)?n.delete(key):n.add(key); return n; });
+  }
+  function inlineChHasPicked(ch){ return CHAPTERS_DATA.find(c=>c.ch===ch)?.verses.some(v=>inlinePicked.has(`${ch}-${v.v}`)); }
+  function saveSelection(){
+    stSaveSel({ mode, selMode, selChs:[...selChs], sChIdx, sV, eChIdx, eV, inlinePicked:[...inlinePicked] });
+    setSaveFlash(true); setTimeout(()=>setSaveFlash(false),1800);
+  }
+  function getVersePool(){
+    if(selMode==='chapter'){
+      const verses=[];
+      [...selChs].forEach(ch=>{ const cd=CHAPTERS_DATA.find(c=>c.ch===ch); if(cd) cd.verses.forEach(v=>verses.push({ch,v:v.v,t:v.t})); });
+      return verses;
+    }
+    if(selMode==='custom'){
+      const verses=[];
+      CHAPTERS_DATA.forEach(cd=>cd.verses.forEach(v=>{ if(inlinePicked.has(`${cd.ch}-${v.v}`)) verses.push({ch:cd.ch,v:v.v,t:v.t}); }));
+      return verses;
+    }
+    const sk=vkey(CHAPTERS_DATA[sChIdx].ch,sV), ek=vkey(CHAPTERS_DATA[eChIdx].ch,eV);
+    const verses=[];
+    CHAPTERS_DATA.forEach(cd=>cd.verses.forEach(v=>{ const k=vkey(cd.ch,v.v); if(k>=sk&&k<=ek) verses.push({ch:cd.ch,v:v.v,t:v.t}); }));
+    return verses;
+  }
+  /* Only ever the speaker-tag verses; in situations mode, only those whose
+     quote also has a unique point with something left to type. */
+  function getItems(m){
+    const out = [];
+    getVersePool().forEach(v=>{
+      const key = v.ch+'-'+v.v;
+      const tags = stTagIndex[key];
+      if(!tags || !tags.length) return;
+      const boxes = stBuildBoxes(v.t, tags, stQuoteIndex[key], m);
+      if(!boxes) return;
+      // 10s on the clock, plus 1.5s for every word that has to be typed
+      const words = boxes.reduce((a,b)=>a+b.expect.trim().split(/\s+/).filter(Boolean).length,0);
+      out.push({ ch:v.ch, v:v.v, t:v.t, boxes:boxes, secs: Math.round(10+1.5*words),
+                 uniqueN: (stQuoteIndex[key]&&stQuoteIndex[key].uniqueN)||0 });
+    });
+    return out;
+  }
+  function startQuiz(){
+    const items = getItems(mode);
+    if(items.length<1) return;
+    const shuffled = items.slice().sort(()=>Math.random()-.5);
+    setPool(shuffled); setQIdx(0);
+    setVals(new Array(shuffled[0].boxes.length).fill(''));
+    setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(shuffled[0].secs);
+    setPhase('playing');
+  }
+  function lockIn(viaTimeout){
+    if(locked) return;
+    clearTimeout(timerRef.current);
+    const cur = pool[qIdx];
+    const marks = cur.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect));
+    setLocked(true); setWasTimeout(!!viaTimeout);
+    setHistory(h=>[...h,{ ch:cur.ch, v:cur.v, boxes:cur.boxes.map(b=>({kind:b.kind,expect:b.expect})),
+      given:vals.slice(), marks, timedOut:!!viaTimeout }]);
+  }
+  function advance(){
+    const next = qIdx+1;
+    if(next>=pool.length){ setPhase('results'); return; }
+    setQIdx(next);
+    setVals(new Array(pool[next].boxes.length).fill(''));
+    setLocked(false); setWasTimeout(false); setTimeLeft(pool[next].secs);
+  }
+  function restart(){
+    clearTimeout(timerRef.current);
+    setPhase('setup'); setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(20);
+  }
+  function tally(h){
+    return { c: h.reduce((a,x)=>a+x.marks.filter(Boolean).length,0),
+             t: h.reduce((a,x)=>a+x.marks.length,0) };
+  }
+  React.useEffect(()=>{
+    if(phase!=='results') return;
+    if(window.wardifyLogScore && window.wardifyLogScore.speakerTags){
+      const s = tally(history);
+      window.wardifyLogScore.speakerTags(s.c, s.t);
+    }
+  },[phase]);
+  React.useEffect(()=>{
+    if(phase!=='playing' || !window.wardifyActivity) return;
+    window.wardifyActivity.set(function(){
+      if(window.wardifyLogScore && window.wardifyLogScore.speakerTags && history.length>0){
+        const s = tally(history);
+        window.wardifyLogScore.speakerTags(s.c, s.t, 'tab-closed');
+      }
+    });
+    return function(){ if(window.wardifyActivity) window.wardifyActivity.set(null); };
+  },[phase, history]);
+
+  const dc = {background:'rgba(22,22,28,0.90)',border:'1px solid rgba(90,90,110,0.4)',borderRadius:14,backdropFilter:'blur(8px)'};
+  const lbl = {fontFamily:'Cinzel,serif',fontSize:'.6rem',letterSpacing:'.12em',color:'rgba(200,200,220,0.45)',marginBottom:'.7rem'};
+
+  /* ─── SETUP ─── */
+  if(phase==='setup'){
+    const items = getItems(mode);
+    const boxCount = items.reduce((a,x)=>a+x.boxes.length,0);
+    const enough = items.length>=1;
+    return (
+      <div style={{position:'relative',minHeight:'100vh'}}>
+        <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+        <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+          <div style={{position:'fixed',top:'1.1rem',left:'1rem',zIndex:60,display:'flex',gap:'.6rem'}}>
+            <button className="kq-nav-btn" onClick={onBack}>← Back</button>
+          </div>
+          <div style={{paddingTop:'3.5rem',textAlign:'center',marginBottom:'1.6rem'}}>
+            <div style={{fontFamily:'Cinzel,serif',fontSize:'1.55rem',letterSpacing:'.08em',color:'#2a2440',marginBottom:'.3rem',textShadow:'0 1px 10px rgba(255,255,255,0.6)'}}>Speaker Tags</div>
+            <div style={{fontStyle:'italic',fontSize:'.88rem',color:'#4a4466',textShadow:'0 1px 8px rgba(255,255,255,0.7)'}}>Who said it — fill the blank before the clock runs out</div>
+          </div>
+          {/* Mode */}
+          <div style={{...dc,padding:'1.1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>MODE</div>
+            <div style={{display:'flex',gap:'1rem',justifyContent:'center',flexWrap:'wrap'}}>
+              {[['verse','Full Verse'],['situations','Situations']].map(([val,label])=>{
+                const on=mode===val;
+                return <button key={val} onClick={()=>setMode(val)}
+                  style={{fontFamily:'Cinzel,serif',fontSize:'.82rem',padding:'.7rem 1.4rem',minWidth:'165px',borderRadius:9,
+                    border:`1px solid ${on?'rgba(160,120,255,0.65)':'rgba(90,90,110,0.35)'}`,
+                    background:on?'rgba(120,80,220,0.22)':'rgba(25,25,35,0.6)',
+                    color:on?'#c4a8ff':'rgba(180,180,200,0.5)',cursor:'pointer',transition:'all .15s',lineHeight:1.5}}>
+                  {label}
+                </button>;
+              })}
+            </div>
+            <div style={{textAlign:'center',marginTop:'.55rem',fontStyle:'italic',fontSize:'.73rem',color:'rgba(170,170,195,0.55)'}}>
+              {mode==='verse'
+                ? 'The whole verse, with only the speaker tag blanked'
+                : 'Only the quote’s unique jump point is shown — fill in the rest of the quote and the tag'}
+            </div>
+          </div>
+          {/* Passage selection */}
+          <div style={{...dc,padding:'1.1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>PASSAGE SELECTION</div>
+            <div style={{display:'flex',gap:'.5rem',justifyContent:'center',marginBottom:'1rem',flexWrap:'wrap'}}>
+              {['chapter','range','custom'].map(m=>{
+                const on=selMode===m;
+                return <button key={m} onClick={()=>setSelMode(m)} style={{fontFamily:'Cinzel,serif',fontSize:'.74rem',padding:'.5rem 1rem',borderRadius:8,border:`1px solid ${on?'rgba(160,120,255,0.7)':'rgba(100,100,130,0.35)'}`,background:on?'rgba(120,80,220,0.22)':'rgba(30,30,40,0.6)',color:on?'#c4a8ff':'rgba(180,180,200,0.5)',cursor:'pointer',transition:'all .15s'}}>
+                  {m==='chapter'?'Chapter(s)':m==='range'?'Passage Range':'Custom Verses'}
+                </button>;
+              })}
+            </div>
+            {selMode==='chapter' && (
+              <>
+                <div style={{display:'flex',flexWrap:'wrap',gap:'.4rem',justifyContent:'center',marginBottom:'.5rem'}}>
+                  {allChapters.map(ch=>{
+                    const on=selChs.has(ch);
+                    return <button key={ch} onClick={()=>setSelChs(p=>{const n=new Set(p);n.has(ch)?n.delete(ch):n.add(ch);return n;})}
+                      style={{fontFamily:'Cinzel,serif',fontSize:'.72rem',width:'2.6rem',height:'2.6rem',borderRadius:7,border:`1px solid ${on?'rgba(160,120,255,0.6)':'rgba(90,90,110,0.35)'}`,background:on?'rgba(120,80,220,0.2)':'rgba(25,25,35,0.7)',color:on?'#c4a8ff':'rgba(160,160,180,0.45)',cursor:'pointer',transition:'all .15s'}}>
+                      {ch}</button>;
+                  })}
+                </div>
+                <div style={{display:'flex',gap:'.5rem',justifyContent:'center'}}>
+                  <button onClick={()=>setSelChs(new Set(allChapters))} style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',padding:'.2rem .65rem',borderRadius:6,border:'1px solid rgba(90,90,110,0.35)',background:'rgba(30,30,40,0.6)',color:'rgba(180,180,200,0.5)',cursor:'pointer'}}>All</button>
+                  <button onClick={()=>setSelChs(new Set())} style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',padding:'.2rem .65rem',borderRadius:6,border:'1px solid rgba(90,90,110,0.35)',background:'rgba(30,30,40,0.6)',color:'rgba(180,180,200,0.5)',cursor:'pointer'}}>None</button>
+                </div>
+              </>
+            )}
+            {selMode==='range' && (
+              <div style={{display:'flex',gap:'.55rem',justifyContent:'center',alignItems:'center',flexWrap:'wrap'}}>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>FROM</span>
+                <select className="rsel" value={sChIdx} onChange={e=>{const i=+e.target.value;setSChIdx(i);setSV(1);}}>
+                  {CHAPTERS_DATA.map((c,i)=><option key={i} value={i}>Ch.{c.ch}</option>)}
+                </select>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>v.</span>
+                <select className="rsel" value={sV} onChange={e=>setSV(+e.target.value)}>
+                  {CHAPTERS_DATA[sChIdx].verses.map(vr=><option key={vr.v} value={vr.v}>{vr.v}</option>)}
+                </select>
+                <span style={{color:'rgba(140,140,160,0.5)'}}>—</span>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>TO</span>
+                <select className="rsel" value={eChIdx} onChange={e=>{const i=+e.target.value;setEChIdx(i);setEV(CHAPTERS_DATA[i].verses.length);}}>
+                  {CHAPTERS_DATA.map((c,i)=><option key={i} value={i}>Ch.{c.ch}</option>)}
+                </select>
+                <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'rgba(180,180,200,0.45)'}}>v.</span>
+                <select className="rsel" value={eV} onChange={e=>setEV(+e.target.value)}>
+                  {CHAPTERS_DATA[eChIdx].verses.map(vr=><option key={vr.v} value={vr.v}>{vr.v}</option>)}
+                </select>
+              </div>
+            )}
+            {selMode==='custom' && (
+              <div>
+                <div style={{display:'flex',flexWrap:'wrap',gap:'.4rem',justifyContent:'center',marginBottom:'.6rem'}}>
+                  {allChapters.map(ch=>{
+                    const isOpen=inlineOpenChs.has(ch);
+                    const hasPicked=inlineChHasPicked(ch);
+                    return <button key={ch} onClick={()=>toggleInlineCh(ch)}
+                      style={{fontFamily:'Cinzel,serif',fontSize:'.72rem',width:'2.6rem',height:'2.6rem',borderRadius:7,position:'relative',
+                        border:`1px solid ${isOpen?'rgba(160,120,255,0.7)':hasPicked?'rgba(100,220,140,0.5)':'rgba(90,90,110,0.35)'}`,
+                        background:isOpen?'rgba(120,80,220,0.2)':hasPicked?'rgba(80,180,100,0.1)':'rgba(25,25,35,0.7)',
+                        color:isOpen?'#c4a8ff':hasPicked?'#80e098':'rgba(160,160,180,0.45)',cursor:'pointer',transition:'all .15s'}}>
+                      {ch}</button>;
+                  })}
+                </div>
+                {[...inlineOpenChs].map(ch=>{
+                  const cd=CHAPTERS_DATA.find(c=>c.ch===ch);
+                  if(!cd) return null;
+                  return (
+                    <div key={ch} style={{marginBottom:'.6rem'}}>
+                      <div style={{fontFamily:'Cinzel,serif',fontSize:'.66rem',color:'rgba(180,180,200,0.5)',marginBottom:'.3rem'}}>Chapter {ch}</div>
+                      <div style={{display:'flex',flexWrap:'wrap',gap:'.3rem'}}>
+                        {cd.verses.map(v=>{
+                          const on=inlinePicked.has(`${ch}-${v.v}`);
+                          const usable=!!stBuildBoxes(v.t, stTagIndex[ch+'-'+v.v]||[], stQuoteIndex[ch+'-'+v.v], mode);
+                          return <button key={v.v} onClick={()=>toggleInlineVerse(ch,v.v)} title={v.t.slice(0,60)+'…'}
+                            style={{fontFamily:'Cinzel,serif',fontSize:'.65rem',padding:'.25rem .55rem',borderRadius:7,
+                              border:`1px solid ${on?'rgba(100,220,140,0.5)':'rgba(90,90,110,0.3)'}`,
+                              background:on?'rgba(80,180,100,0.15)':'rgba(25,25,35,0.6)',
+                              color:on?'#80e098':usable?'rgba(200,170,255,0.65)':'rgba(150,150,170,0.32)',cursor:'pointer',transition:'all .12s'}}>
+                            {v.v}</button>;
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+                {inlineOpenChs.size===0 && (
+                  <div style={{textAlign:'center',fontStyle:'italic',fontSize:'.8rem',color:'rgba(160,160,180,0.4)',marginTop:'.3rem'}}>
+                    Tap a chapter number to pick verses — purple numbers work in this mode
+                  </div>
+                )}
+                <div style={{textAlign:'center',marginTop:'.5rem',fontSize:'.75rem',fontFamily:'Cinzel,serif',color:'rgba(160,160,180,0.45)'}}>
+                  {inlinePicked.size} verse{inlinePicked.size!==1?'s':''} selected
+                </div>
+              </div>
+            )}
+            <div style={{textAlign:'center',marginTop:'.75rem',fontFamily:'Cinzel,serif',fontSize:'.65rem',color:enough?'rgba(160,160,180,0.5)':'rgba(220,100,80,0.7)'}}>
+              {items.length} verse{items.length!==1?'s':''} · {boxCount} box{boxCount!==1?'es':''} to fill
+              {!enough?' · nothing to quiz on':''}
+            </div>
+          </div>
+          <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={lbl}>HOW IT WORKS</div>
+            <div style={{fontSize:'.84rem',color:'rgba(190,190,210,0.75)',lineHeight:1.65}}>
+              {mode==='verse'
+                ? <>Each verse appears with its speaker tag blanked out. Type the missing tag — the whole thing goes in one box, however many words it is.</>
+                : <>Only the unique jump point of the quote is shown — the shortest opening no other quote in the material shares. Fill in the rest of the quote <em>and</em> the speaker tag. A tag sitting mid-quote splits the remainder into two boxes.</>}
+              {' '}The clock is 10 seconds plus 1.5 seconds for every word you have to type,
+              so it scales with the verse. Every box you get right is worth{' '}
+              <strong style={{color:'#c4a8ff'}}>1 point</strong>.
+            </div>
+          </div>
+          <div style={{display:'flex',flexDirection:'column',alignItems:'center',gap:'.7rem',marginTop:'1.1rem'}}>
+            <button onClick={saveSelection}
+              style={{fontFamily:'Cinzel,serif',fontSize:'.75rem',padding:'.45rem 1.4rem',borderRadius:8,border:'1px solid rgba(90,90,110,0.4)',background:'rgba(30,30,40,0.7)',color:saveFlash?'#80e098':'rgba(180,180,200,0.55)',cursor:'pointer',transition:'all .2s'}}>
+              {saveFlash?'✓ Saved!':'Save Selection'}
+            </button>
+            <button onClick={startQuiz} disabled={!enough}
+              style={{fontFamily:'Cinzel,serif',fontSize:'.9rem',letterSpacing:'.06em',padding:'.75rem 2.4rem',borderRadius:10,border:'none',
+                background:enough?'linear-gradient(135deg,#8844cc,#5522aa)':'rgba(60,60,80,0.4)',
+                color:enough?'#f0e8ff':'rgba(140,140,160,0.4)',cursor:enough?'pointer':'default',
+                boxShadow:enough?'0 4px 22px rgba(120,60,200,0.35)':'none',transition:'all .2s'}}>
+              Start Drill
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ─── PLAYING ─── */
+  if(phase==='playing'){
+    const current = pool[qIdx];
+    const marksNow = locked ? current.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect)) : null;
+    const sofar = tally(history);
+    const urgent = timeLeft<=5;
+    const segs = [];
+    let last = 0;
+    current.boxes.forEach((bx,i)=>{
+      if(bx.a>last) segs.push(<span key={'s'+i}>{current.t.slice(last,bx.a)}</span>);
+      const ok = marksNow ? marksNow[i] : null;
+      const bg = ok===true?'rgba(80,200,120,.16)':ok===false?'rgba(220,80,80,.16)':'rgba(40,40,55,0.88)';
+      const bd = ok===true?'#50c878':ok===false?'#e05555':'rgba(160,120,255,0.55)';
+      if(bx.kind==='quote'){
+        segs.push(
+          <textarea key={'b'+i} value={vals[i]||''} disabled={locked} rows={2}
+            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            placeholder="…the rest of the quote"
+            style={{display:'block',width:'100%',boxSizing:'border-box',margin:'.45rem 0',
+              fontFamily:"'Crimson Pro',serif",fontSize:'1rem',lineHeight:1.5,padding:'.4rem .6rem',
+              borderRadius:8,resize:'vertical',background:bg,border:`1px solid ${bd}`,color:'#f0ecff',outline:'none'}}/>
+        );
+      } else {
+        segs.push(
+          <input key={'b'+i} value={vals[i]||''} disabled={locked}
+            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); lockIn(false); } }}
+            placeholder="speaker tag"
+            style={{display:'inline-block',minWidth:'9rem',
+              width:`${Math.max(9,Math.min(22,bx.expect.length*0.62))}rem`,
+              fontFamily:"'Crimson Pro',serif",fontSize:'1rem',padding:'.15rem .5rem',margin:'0 .15rem',
+              borderRadius:6,verticalAlign:'baseline',background:bg,border:`1px solid ${bd}`,
+              color:'#f0ecff',outline:'none'}}/>
+        );
+      }
+      last = bx.b;
+    });
+    if(last<current.t.length) segs.push(<span key="end">{current.t.slice(last)}</span>);
+    return (
+      <div style={{position:'relative',minHeight:'100vh'}}>
+        <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+        <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+          <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',paddingTop:'.5rem',marginBottom:'1rem'}}>
+            <button className="kq-nav-btn" onClick={()=>{
+              if(window.wardifyLogScore&&window.wardifyLogScore.speakerTags&&history.length>0){
+                const s=tally(history); window.wardifyLogScore.speakerTags(s.c,s.t);
+              }
+              restart();
+            }}>✕ Exit</button>
+            <div style={{display:'flex',alignItems:'center',gap:'.7rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#4a4466'}}>{qIdx+1}/{pool.length}</span>
+              <div style={{background:'rgba(255,255,255,0.5)',borderRadius:20,height:4,width:80,overflow:'hidden'}}>
+                <div style={{height:'100%',background:'#8844cc',width:`${((qIdx+1)/pool.length)*100}%`,transition:'width .3s',borderRadius:20}}/>
+              </div>
+            </div>
+            <div style={{display:'flex',gap:'.4rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#1d7a3a'}}>{sofar.c}✓</span>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.63rem',color:'#a32626'}}>{sofar.t-sofar.c}✗</span>
+            </div>
+          </div>
+          <div style={{marginBottom:'.8rem'}}>
+            <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'.3rem'}}>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.62rem',color:'#4a4466'}}>
+                {current.ch}:{current.v} · {current.secs}s allowed{mode==='situations'?` · unique at ${current.uniqueN} word${current.uniqueN!==1?'s':''}`:''}
+              </span>
+              <span style={{fontFamily:'Cinzel,serif',fontSize:'.8rem',color:locked?'#6a6480':urgent?'#c0392b':'#5b3aa8'}}>
+                {locked?'—':timeLeft+'s'}
+              </span>
+            </div>
+            <div style={{background:'rgba(255,255,255,0.5)',borderRadius:20,height:5,overflow:'hidden'}}>
+              <div style={{height:'100%',background:urgent?'#e05555':'#8844cc',width:`${Math.max(0,(timeLeft/Math.max(1,current.secs))*100)}%`,transition:'width .9s linear',borderRadius:20}}/>
+            </div>
+          </div>
+          <div style={{...dc,padding:'1.4rem 1.4rem 1.2rem',marginBottom:'.8rem'}}>
+            <div style={{fontSize:'1.06rem',lineHeight:2.2,color:'#e8e8f0'}}>{segs}</div>
+          </div>
+          {locked && (
+            <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'.8rem'}}>
+              <div style={lbl}>{wasTimeout?'TIME — THE ANSWERS WERE':'THE ANSWERS WERE'}</div>
+              {current.boxes.map((bx,i)=>(
+                <div key={i} style={{display:'flex',gap:'.6rem',alignItems:'baseline',marginBottom:'.4rem'}}>
+                  <span style={{color:marksNow[i]?'#44cc66':'#cc4444',fontSize:'.95rem'}}>{marksNow[i]?'✓':'✗'}</span>
+                  <span style={{fontFamily:'Cinzel,serif',fontSize:'.58rem',letterSpacing:'.1em',color:'rgba(170,150,230,0.7)',minWidth:'3.1rem'}}>
+                    {bx.kind==='quote'?'QUOTE':'TAG'}
+                  </span>
+                  <span style={{fontSize:'1rem',color:'#e8e8f0',flex:1}}>{bx.expect}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div style={{display:'flex',justifyContent:'center',gap:'.7rem'}}>
+            {!locked && (
+              <button onClick={()=>lockIn(false)}
+                style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',letterSpacing:'.05em',padding:'.65rem 2rem',borderRadius:10,border:'none',
+                  background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer',boxShadow:'0 4px 18px rgba(120,60,200,0.3)'}}>
+                Check
+              </button>
+            )}
+            {locked && (
+              <button onClick={advance}
+                style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',letterSpacing:'.05em',padding:'.65rem 2rem',borderRadius:10,border:'none',
+                  background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer',boxShadow:'0 4px 18px rgba(120,60,200,0.3)'}}>
+                {qIdx+1>=pool.length?'See Results':'Next →'}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ─── RESULTS ─── */
+  const s = tally(history);
+  const pct = s.t>0?Math.round((s.c/s.t)*100):0;
+  return (
+    <div style={{position:'relative',minHeight:'100vh'}}>
+      <canvas ref={canvasRef} style={{position:'fixed',top:0,left:0,width:'100%',height:'100%',zIndex:2,pointerEvents:'none'}}/>
+      <div style={{position:'relative',zIndex:3,maxWidth:700,margin:'0 auto',padding:'1rem 1.2rem 6rem',fontFamily:"'Crimson Pro',serif"}}>
+        <div style={{position:'fixed',top:'1.1rem',left:'1rem',zIndex:60}}>
+          <button className="kq-nav-btn" onClick={onBack}>← Back</button>
+        </div>
+        <div style={{paddingTop:'3.5rem',textAlign:'center',marginBottom:'1.4rem'}}>
+          <div style={{fontFamily:'Cinzel,serif',fontSize:'1.5rem',letterSpacing:'.08em',color:'#2a2440',textShadow:'0 1px 10px rgba(255,255,255,0.65)'}}>
+            Speaker Tags{mode==='situations'?' · Situations':''}
+          </div>
+          <div style={{fontSize:'2.6rem',color:'#5b3aa8',marginTop:'.5rem',textShadow:'0 1px 10px rgba(255,255,255,0.6)'}}>
+            {s.c}<span style={{fontSize:'1.2rem',color:'#4a4466'}}> / {s.t}</span>
+          </div>
+          <div style={{fontFamily:'Cinzel,serif',fontSize:'.78rem',color:'#4a4466',marginTop:'.2rem'}}>
+            {pct}% · {s.c} point{s.c!==1?'s':''} earned
+          </div>
+        </div>
+        <div style={{...dc,padding:'1rem 1.2rem',marginBottom:'1rem',maxHeight:'46vh',overflowY:'auto'}}>
+          <div style={lbl}>EVERY BOX</div>
+          {history.map((h,i)=>(
+            <div key={i} style={{marginBottom:'.5rem',paddingBottom:'.45rem',borderBottom:'1px solid rgba(90,90,110,0.2)'}}>
+              <div style={{fontFamily:'Cinzel,serif',fontSize:'.62rem',color:'rgba(180,180,200,0.42)'}}>
+                {h.ch}:{h.v}{h.timedOut?' · timed out':''}
+              </div>
+              {h.boxes.map((bx,j)=>(
+                <div key={j} style={{display:'flex',gap:'.5rem',alignItems:'baseline'}}>
+                  <span style={{color:h.marks[j]?'#44cc66':'#cc4444',fontSize:'.85rem'}}>{h.marks[j]?'✓':'✗'}</span>
+                  <span style={{fontFamily:'Cinzel,serif',fontSize:'.55rem',letterSpacing:'.1em',color:'rgba(170,150,230,0.65)',minWidth:'2.9rem'}}>
+                    {bx.kind==='quote'?'QUOTE':'TAG'}
+                  </span>
+                  <span style={{fontSize:'.95rem',color:'#e8e8f0',flex:1}}>{bx.expect}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+        <div style={{display:'flex',justifyContent:'center',gap:'.7rem'}}>
+          <button onClick={restart}
+            style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',padding:'.65rem 1.8rem',borderRadius:10,border:'none',
+              background:'linear-gradient(135deg,#8844cc,#5522aa)',color:'#f0e8ff',cursor:'pointer'}}>
+            Again
+          </button>
+          <button onClick={onBack}
+            style={{fontFamily:'Cinzel,serif',fontSize:'.85rem',padding:'.65rem 1.8rem',borderRadius:10,border:'1px solid rgba(90,90,110,0.4)',
+              background:'rgba(30,30,40,0.7)',color:'rgba(180,180,200,0.6)',cursor:'pointer'}}>
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSectionLocator, onOddOneOut, onSituationQuotations, onAnswerJudge, onH2H, onSpeakerTags }) {
   const canvasRef = React.useRef(null);
   React.useEffect(()=>{
     if(window.BgMgr) window.BgMgr.setToolsMode(true);
@@ -32754,6 +35639,7 @@ function MoreToolsPage({ onBack, onKeywords, onStudy, onRefMatch, onDrag, onSect
     { icon:'odd', name:'Odd One Out', desc:'Three from one chapter, one from another — spot the intruder', action: onOddOneOut },
     { icon:'🌱', name:'Situation Quotations', desc:'What was the unique start of each spoken word in Luke?', action: onSituationQuotations },
     { icon:'⚖️', name:'Answer Judge Material', desc:'Navigate Luke by chapter and verse — glowing context reader', action: onAnswerJudge },,
+    { icon:'🗣️', name:'Speaker Tags', desc:'Who said it — fill in the blanked speaker tag against the clock', action: onSpeakerTags },
     { icon:'⚔️', name:'Head to Head', desc:'Keyword Blitz, Sorting Race, or Stumped You! — pick your battle', action: onH2H },
   ];
   return (
@@ -33033,6 +35919,9 @@ function App({ onScore }){
   if(page === 'oddoneout'){
     return <OddOneOutPage onBack={()=>setPage('tools')} />;
   }
+  if(page === 'speakertags'){
+    return <SpeakerTagsPage onBack={()=>setPage('tools')} initialCustomVerses={customVerses} />;
+  }
   if(page === 'h2h'){
     return <HeadToHeadPage onBack={()=>setPage('tools')} initialCustomVerses={customVerses} />;
   }
@@ -33048,6 +35937,7 @@ function App({ onScore }){
       onSituationQuotations={()=>setPage('situationquotations')}
       onAnswerJudge={()=>setPage('answerjudge')}
       onH2H={()=>setPage('h2h')}
+      onSpeakerTags={()=>setPage('speakertags')}
     />;
   }
   if(page === 'keywords'){
