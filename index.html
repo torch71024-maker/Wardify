@@ -903,6 +903,8 @@ window.wardifyLogScore = (function(){
   function logQuizTool(tool, correct, total, chapterCount, context, mode){
     var lim=getEffectiveLimits();
     var limit=tool==='Section Locator'?lim.sl:lim.tool;
+    // Reference Matching is exempt from the daily points cap.
+    var uncapped=tool==='Reference Matching';
     var pts=0, reason='', countsForAvg=1;
     var dailySoFar=getDailyPoints(tool);
     var remaining=Math.max(0,limit-dailySoFar);
@@ -915,14 +917,14 @@ window.wardifyLogScore = (function(){
       countsForAvg=0;
     } else if(correct===0){
       reason='No correct answers';
-    } else if(remaining<=0){
+    } else if(remaining<=0&&!uncapped){
       reason='Daily cap reached ('+limit+' pts/day for '+tool+')';
     } else {
       var kqAllSel=tool==='Keywords Quiz'&&window.wardifyTotalChapters&&chapterCount>=window.wardifyTotalChapters;
       rawPts=Math.round(correct*chapterCount*0.1*100)/100;
-      if(kqAllSel){
+      if(kqAllSel||uncapped){
         pts=rawPts;
-        reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x '+chapterCount+' chapters x 0.1) [KQ all chapters — no cap]';
+        reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x '+chapterCount+' chapters x 0.1) ['+(uncapped?'Reference Matching — no cap':'KQ all chapters — no cap')+']';
       } else {
         pts=Math.min(rawPts,remaining);
         pts=Math.round(pts*100)/100;
