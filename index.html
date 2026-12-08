@@ -64728,26 +64728,44 @@ function wardifyStartTracker(){
     var params = Object.keys(payload).map(function(k){
       return encodeURIComponent(k)+'='+encodeURIComponent(payload[k]);
     }).join('&');
-    // Use fetch with no-cors — if it throws, we're offline
+    var url = ENDPOINT + '?callback=wardify&' + params;
+    // keepalive:true lets the request outlive the document. Without it the
+    // browser cancels the send while tearing the page down — which is exactly
+    // when pagehide/beforeunload fire, and precisely why scores (which set it)
+    // survived a tab close and sessions did not. Same transport as queueScore.
+    var fired = false;
     try {
-      fetch(ENDPOINT + '?callback=wardify&' + params, {mode:'no-cors'})
-        .then(function(){
-          // Success — if this was a retry, it's already removed from queue
-        })
-        .catch(function(){
-          // Failed — queue it if not already queued
-          if(!isRetry){
-            var queue = JSON.parse(localStorage.getItem('wardify_retry_queue')||'[]');
-            queue.push(payload);
-            localStorage.setItem('wardify_retry_queue', JSON.stringify(queue));
-          }
-        });
+      if(typeof fetch === 'function'){
+        fetch(url, {method:'GET', mode:'no-cors', keepalive:true})
+          .then(function(){
+            // Success — if this was a retry, it's already removed from queue
+          })
+          .catch(function(){
+            // Failed — queue it if not already queued. Note this can only run
+            // while the page is still alive (offline, DNS failure, etc.); a
+            // send cancelled at teardown never gets here, which is why the
+            // keepalive flag above has to carry it rather than this handler.
+            if(!isRetry){
+              var queue = JSON.parse(localStorage.getItem('wardify_retry_queue')||'[]');
+              queue.push(payload);
+              localStorage.setItem('wardify_retry_queue', JSON.stringify(queue));
+            }
+          });
+        fired = true;
+      }
     } catch(ex) {
       if(!isRetry){
         var queue = JSON.parse(localStorage.getItem('wardify_retry_queue')||'[]');
         queue.push(payload);
         localStorage.setItem('wardify_retry_queue', JSON.stringify(queue));
       }
+    }
+    // Belt and braces for browsers without fetch, or where it threw outright.
+    if(!fired && typeof navigator !== 'undefined' && navigator.sendBeacon){
+      try { fired = !!navigator.sendBeacon(url); } catch(e){}
+    }
+    if(!fired){
+      try { var im = new Image(); im.src = url; fired = true; } catch(e){}
     }
   }
   function flushRetryQueue(){
