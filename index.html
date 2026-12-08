@@ -847,14 +847,10 @@ window.wardifyLogScore = (function(){
       reason = 'Points only awarded at Levels 1-6 (current level ' + level + ')';
     } else {
       // Per-verse: (level x 0.01) per blank — 0.01 at Level 1 up to 0.06 at
-      // Level 6 — only if the verse is perfect AND unhinted, once per verse
-      // per day PER LEVEL (the lock key is 'mainframe' + level).
+      // Level 6 — awarded whenever the verse is perfect AND unhinted. There is
+      // no longer a once-per-verse-per-day lock: repeat study scores every time.
       // Custom-verse selection and passage-range selection both count at the same rate.
       (perfectVerses || []).forEach(function(ref){
-        if(verseUsedToday('mainframe' + level, ref)){
-          duplicateVerses++;
-          return;
-        }
         var blanks = (verseBlankCounts && verseBlankCounts[ref]) || 0;
         // Rate rises with the level: 0.01 at Level 1 through 0.06 at Level 6.
         pts += blanks * (level * 0.01);
@@ -864,16 +860,15 @@ window.wardifyLogScore = (function(){
         // from anywhere else can never award the keyword bonus.
         var kwN = (level === 6 && verseKeywordCounts && verseKeywordCounts[ref]) || 0;
         if(kwN) pts += kwN * 0.5;
-        markVerseUsed('mainframe' + level, ref);
         creditedVerses++;
       });
       if(attempted === 0){
         reason = 'No perfectly completed verses (a verse must have every blank correct and no hints used)';
       }
     }
-    // Mainframe is UNCAPPED. Points are awarded in full.
-    // The one-credit-per-verse-per-day rule above still applies and is
-    // what limits repeat scoring — see verseUsedToday()/markVerseUsed().
+    // Mainframe is UNCAPPED and has no per-verse lock. Points in full, every
+    // time. verseUsedToday()/markVerseUsed() are left defined but unused so a
+    // lock can be reinstated without rebuilding this.
     var rawPts = Math.round(pts * 100) / 100;
     pts = rawPts;
     if(!reason){
@@ -901,13 +896,8 @@ window.wardifyLogScore = (function(){
     });
   }
   function logQuizTool(tool, correct, total, chapterCount, context, mode){
-    var lim=getEffectiveLimits();
-    var limit=tool==='Section Locator'?lim.sl:lim.tool;
-    // Reference Matching is exempt from the daily points cap.
-    var uncapped=tool==='Reference Matching';
+    // No daily cap on any tool: points are awarded in full, every round.
     var pts=0, reason='', countsForAvg=1;
-    var dailySoFar=getDailyPoints(tool);
-    var remaining=Math.max(0,limit-dailySoFar);
     var rawPts=0;
     var isOOOSections=tool==='Odd One Out'&&mode==='sections';
     if(total===0){
@@ -917,23 +907,10 @@ window.wardifyLogScore = (function(){
       countsForAvg=0;
     } else if(correct===0){
       reason='No correct answers';
-    } else if(remaining<=0&&!uncapped){
-      reason='Daily cap reached ('+limit+' pts/day for '+tool+')';
     } else {
-      var kqAllSel=tool==='Keywords Quiz'&&window.wardifyTotalChapters&&chapterCount>=window.wardifyTotalChapters;
       rawPts=Math.round(correct*chapterCount*0.1*100)/100;
-      if(kqAllSel||uncapped){
-        pts=rawPts;
-        reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x '+chapterCount+' chapters x 0.1) ['+(uncapped?'Reference Matching — no cap':'KQ all chapters — no cap')+']';
-      } else {
-        pts=Math.min(rawPts,remaining);
-        pts=Math.round(pts*100)/100;
-        if(pts<rawPts){
-          reason='Capped at daily limit. Earned '+pts+' of '+rawPts+' eligible ('+limit+' pts/day).';
-        } else {
-          reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x '+chapterCount+' chapters x 0.1)';
-        }
-      }
+      pts=rawPts;
+      reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x '+chapterCount+' chapters x 0.1)';
     }
     if(pts>0) addDailyPoints(tool,pts);
     var pct=(total>0&&countsForAvg)?Math.round((correct/total)*100):0;
@@ -944,19 +921,14 @@ window.wardifyLogScore = (function(){
       counts_for_avg:countsForAvg});
   }
   function logSpeakerTags(correct, total, context){
-    var lim=getEffectiveLimits();
     var pts=0,reason='';
-    var dailySoFar=getDailyPoints('Speaker Tags');
-    var remaining=Math.max(0,lim.tool-dailySoFar);
-    // 1 point per correct speaker tag, under the standard per-tool daily cap.
+    // 1 point per correct speaker tag. No daily cap.
     var rawPts=Math.round(correct*1*100)/100;
     if(total===0){reason='No speaker tags attempted';}
     else if(correct===0){reason='No correct speaker tags';}
-    else if(remaining<=0){reason='Daily cap reached ('+lim.tool+' pts/day for Speaker Tags)';}
     else{
-      pts=Math.min(rawPts,remaining);pts=Math.round(pts*100)/100;
-      if(pts<rawPts){reason='Capped at daily limit. Earned '+pts+' of '+rawPts+' eligible.';}
-      else{reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x 1)';}
+      pts=rawPts;
+      reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x 1)';
     }
     if(pts>0) addDailyPoints('Speaker Tags',pts);
     var pct=total>0?Math.round((correct/total)*100):0;
@@ -966,18 +938,14 @@ window.wardifyLogScore = (function(){
       reason:reason,context:context||'finished',counts_for_avg:1});
   }
   function logDrag(correct, total, context){
-    var lim=getEffectiveLimits();
     var pts=0,reason='';
-    var dailySoFar=getDailyPoints('Drag Study');
-    var remaining=Math.max(0,lim.tool-dailySoFar);
+    // No daily cap.
     var rawPts=Math.round(correct*0.1*100)/100;
     if(total===0){reason='No items attempted';}
     else if(correct===0){reason='No correct drops';}
-    else if(remaining<=0){reason='Daily cap reached ('+lim.tool+' pts/day for Drag Study)';}
     else{
-      pts=Math.min(rawPts,remaining);pts=Math.round(pts*100)/100;
-      if(pts<rawPts){reason='Capped at daily limit. Earned '+pts+' of '+rawPts+' eligible.';}
-      else{reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x 0.1)';}
+      pts=rawPts;
+      reason='Scored '+pts+' pt'+(pts===1?'':'s')+' ('+correct+' correct x 0.1)';
     }
     if(pts>0) addDailyPoints('Drag Study',pts);
     var pct=total>0?Math.round((correct/total)*100):0;
