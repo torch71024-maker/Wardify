@@ -64595,33 +64595,48 @@ function wardifyStartTracker(){
   window._wardifyTrackerStarted = true;
 (function(){
   var ENDPOINT = 'https://script.google.com/macros/s/AKfycbx7EmyvTlIW_GIKrQj6dGracByt-otf__8UZCgvKxKIVydmg4Zp2zmiMGnnYZQBlsU/exec';
-  var INACTIVITY_MS = 30 * 1000; // 30 seconds
-  var sessionStart = Date.now();
-  var activeMs = 0;          // time spent actively interacting
-  var wallClockMs = 0;       // confirmed wall-clock time (committed after warmup)
-  var pendingMs = 0;         // unconfirmed time within the current run's warmup window
-  var runConfirmed = false;  // true once the current run has crossed WARMUP_MS
-  var WARMUP_MS = 10 * 1000; // time must exceed this in a run before any of it counts
-  var lastActive = Date.now();
-  var lastWall = Date.now();
-  var isActive = true;
-  var isVisible = !document.hidden;
+  var INACTIVITY_MS = 30 * 1000;   // clock pauses after this much no input
+  var WARMUP_MS     = 10 * 1000;   // a visit must last this long before it counts
+  var IDLE_FLUSH_MS = 5 * 60 * 1000; // only bank an idle segment once it's worth a row
+  var MIN_ROW_MS    = 1000;        // never write a row thinner than this
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // A session is a SERIES OF SEGMENTS, not a single one-shot send.
+  //
+  // It used to be one-shot: sendSession() set sent=true and killed the tick
+  // interval, so the first time the page was hidden — which on a phone means
+  // the first time you switch apps, because that fires pagehide — the session
+  // was sealed and every remaining minute of that page load was unrecordable.
+  // Twenty minutes of study landed as a 30-second row, and a second study
+  // block in the same page load produced no row at all.
+  //
+  // Now each flush writes the segment accumulated so far, then mints a fresh
+  // segment id and keeps tracking. Rows are append-only and every segment id
+  // is unique, so totals sum correctly and no server-side upsert is needed.
+  // ─────────────────────────────────────────────────────────────────────────
+  var segmentStart = Date.now();
+  var activeMs     = 0;       // interaction time in the CURRENT segment
+  var wallClockMs  = 0;       // confirmed wall-clock time in the CURRENT segment
+  var pendingMs    = 0;       // unconfirmed time, still inside the warmup
+  var runConfirmed = false;   // sticky for the page's lifetime once earned
+  var lastActive   = Date.now();
+  var lastWall     = Date.now();
+  var isActive     = true;
+  var isVisible    = !document.hidden;
   var inactivityTimer = null;
-  var sent = false;
-  // Stable per-session ID used for client+server dedup. Stored in localStorage
-  // so a re-initialized tracker (pagehide+beforeunload racing, script reload)
-  // can detect that this exact session already posted.
-  var sessionId = 'wfy-' + sessionStart + '-' + Math.random().toString(36).slice(2,10);
+
+  function newSessionId(){
+    return 'wfy-' + Date.now() + '-' + Math.random().toString(36).slice(2,10);
+  }
+  var sessionId = newSessionId();
+
   function isSessionAlreadySent(){
-    try {
-      var key = 'wfy_sess_sent_' + sessionId;
-      return localStorage.getItem(key) === '1';
-    } catch(e){ return false; }
+    try { return localStorage.getItem('wfy_sess_sent_' + sessionId) === '1'; }
+    catch(e){ return false; }
   }
   function markSessionSent(){
     try {
       localStorage.setItem('wfy_sess_sent_' + sessionId, '1');
-      // Cleanup: prune sent-markers older than 24h so localStorage doesn't grow.
       var keysToCheck = [];
       for(var i=0; i<localStorage.length; i++){
         var k = localStorage.key(i);
@@ -64637,25 +64652,25 @@ function wardifyStartTracker(){
   }
   function getPlayerName(){ return localStorage.getItem('wardify_player_name') || 'Unknown'; }
   function getDeviceId(){ return localStorage.getItem('wardify_device_id') || 'unknown'; }
-  function getCurrentBook(){
-    return localStorage.getItem('wardify_book') || 'none';
-  }
+  function getCurrentBook(){ return localStorage.getItem('wardify_book') || 'none'; }
   function formatDuration(ms){
     var s = Math.round(ms / 1000);
     var m = Math.floor(s / 60);
     s = s % 60;
     return m + 'm ' + (s < 10 ? '0' : '') + s + 's';
   }
+
   function tick(){
     var now = Date.now();
     if(isActive){
       activeMs += now - lastActive;
       lastActive = now;
     }
-    // Wall-clock counts whenever the tab is visible AND the user hasn't been
-    // idle for more than INACTIVITY_MS, BUT only after the current run clears
-    // the 10-second warmup. Before that, time is held in `pendingMs` and
-    // discarded if the run ends early.
+    // Wall-clock counts while the tab is visible AND the user isn't idle.
+    // The warmup gate exists to discard drive-by opens; once this page load
+    // has proved itself it stays proved, so stop-start study (read a passage,
+    // type an answer, read the next) keeps counting instead of forfeiting
+    // every run shorter than the warmup.
     if(isVisible && isActive){
       var delta = now - lastWall;
       lastWall = now;
@@ -64664,7 +64679,6 @@ function wardifyStartTracker(){
       } else {
         pendingMs += delta;
         if(pendingMs >= WARMUP_MS){
-          // Crossed the warmup threshold — commit everything retroactively.
           wallClockMs += pendingMs;
           pendingMs = 0;
           runConfirmed = true;
@@ -64672,79 +64686,56 @@ function wardifyStartTracker(){
       }
     }
   }
-  // Tick every second to accumulate active time
   var tickInterval = setInterval(tick, 1000);
+
   function pauseActive(){
-    if(isActive){
-      tick();
-      isActive = false;
-      // Unconfirmed time in this run is forfeit.
-      pendingMs = 0;
-      runConfirmed = false;
-    }
+    if(isActive){ tick(); isActive = false; pendingMs = 0; }
   }
   function resumeActive(){
     if(!isActive){
       var now = Date.now();
       lastActive = now;
-      lastWall = now;    // reset wall baseline — idle gap doesn't count
+      lastWall = now;   // the idle gap itself doesn't count
       isActive = true;
-      // Each resume begins a fresh warmup run. Any pendingMs from a prior
-      // unconfirmed run is discarded; if the prior run was already confirmed
-      // (runConfirmed === true), its wallClockMs stays committed.
       pendingMs = 0;
-      runConfirmed = false;
     }
     resetInactivity();
   }
   function pauseVisible(){
-    if(isVisible){
-      tick();
-      isVisible = false;
-      pendingMs = 0;
-      runConfirmed = false;
-    }
+    if(isVisible){ tick(); isVisible = false; pendingMs = 0; }
   }
   function resumeVisible(){
-    if(!isVisible){
-      lastWall = Date.now();
-      isVisible = true;
-      // Returning from a hidden tab also begins a fresh warmup run.
-      pendingMs = 0;
-      runConfirmed = false;
-    }
+    if(!isVisible){ lastWall = Date.now(); isVisible = true; pendingMs = 0; }
   }
   function resetInactivity(){
     clearTimeout(inactivityTimer);
     inactivityTimer = setTimeout(function(){
-      // Idle PAUSES the clock, it does not end the session. Ending it here
-      // set sent=true and cleared the tick interval, so everything after the
-      // first 30s pause went unrecorded. The next keystroke resumes via
-      // resumeActive(); the session closes on unload/pagehide/midnight.
+      // Idle pauses the clock; it never ends the session. Once a decent block
+      // has built up, bank it as a row right here — while the page is alive
+      // and the network send is reliable — then carry on in a new segment.
       pauseActive();
+      flushSegment('idle', IDLE_FLUSH_MS);
     }, INACTIVITY_MS);
   }
+
+  // ─────────────────────────────── transport ───────────────────────────────
   function sendPayload(payload, isRetry){
     var params = Object.keys(payload).map(function(k){
       return encodeURIComponent(k)+'='+encodeURIComponent(payload[k]);
     }).join('&');
     var url = ENDPOINT + '?callback=wardify&' + params;
     // keepalive:true lets the request outlive the document. Without it the
-    // browser cancels the send while tearing the page down — which is exactly
-    // when pagehide/beforeunload fire, and precisely why scores (which set it)
-    // survived a tab close and sessions did not. Same transport as queueScore.
+    // browser cancels the send while tearing the page down — exactly when
+    // pagehide/beforeunload fire. Same transport as queueScore.
     var fired = false;
     try {
       if(typeof fetch === 'function'){
         fetch(url, {method:'GET', mode:'no-cors', keepalive:true})
-          .then(function(){
-            // Success — if this was a retry, it's already removed from queue
-          })
+          .then(function(){ })
           .catch(function(){
-            // Failed — queue it if not already queued. Note this can only run
-            // while the page is still alive (offline, DNS failure, etc.); a
-            // send cancelled at teardown never gets here, which is why the
-            // keepalive flag above has to carry it rather than this handler.
+            // Only reachable while the page is alive (offline, DNS failure).
+            // A send cancelled at teardown never gets here, which is why the
+            // keepalive flag has to carry it rather than this handler.
             if(!isRetry){
               var queue = JSON.parse(localStorage.getItem('wardify_retry_queue')||'[]');
               queue.push(payload);
@@ -64760,7 +64751,6 @@ function wardifyStartTracker(){
         localStorage.setItem('wardify_retry_queue', JSON.stringify(queue));
       }
     }
-    // Belt and braces for browsers without fetch, or where it threw outright.
     if(!fired && typeof navigator !== 'undefined' && navigator.sendBeacon){
       try { fired = !!navigator.sendBeacon(url); } catch(e){}
     }
@@ -64771,31 +64761,25 @@ function wardifyStartTracker(){
   function flushRetryQueue(){
     var queue = JSON.parse(localStorage.getItem('wardify_retry_queue')||'[]');
     if(!queue.length) return;
-    // Clear queue first, then attempt each one
     localStorage.setItem('wardify_retry_queue', JSON.stringify([]));
-    queue.forEach(function(payload){
-      sendPayload(payload, true);
-    });
+    queue.forEach(function(payload){ sendPayload(payload, true); });
   }
-  function sendSession(reason){
-    if(sent) return;
-    // Persistent guard: if THIS session (by sessionId) already sent — even if the
-    // tracker was re-initialized and in-memory `sent` is false — do not send again.
-    if(isSessionAlreadySent()) { sent = true; return; }
+
+  // ──────────────────────────── segment flushing ───────────────────────────
+  // Writes the current segment as a row, then starts a new one and KEEPS
+  // TRACKING. Never clears the tick interval — the page stays measurable for
+  // as long as it is open.
+  function flushSegment(reason, minMs){
+    if(isSessionAlreadySent()) return;
     var playerName = getPlayerName();
     if(!playerName || playerName === 'Unknown') return;
     tick();
-    // Gate: session row only logs if the user accumulated confirmed wall-clock time.
-    // Sessions shorter than ~10s (didn't cross warmup) are silently dropped.
-    // Points log independently and are NOT gated by this.
-    if(wallClockMs < 1000) return;
-    sent = true;
+    if(wallClockMs < (minMs || MIN_ROW_MS)) return;
+
     markSessionSent();
-    clearInterval(tickInterval);
-    clearTimeout(inactivityTimer);
-    var payload = {
+    sendPayload({
       session_id: sessionId,
-      player: getPlayerName(),
+      player: playerName,
       device: getDeviceId(),
       book: getCurrentBook(),
       date: new Date().toLocaleDateString(),
@@ -64804,22 +64788,25 @@ function wardifyStartTracker(){
       duration_ms: wallClockMs,
       active_ms: activeMs,
       reason: reason
-    };
-    sendPayload(payload);
+    });
+
+    // Begin a fresh segment. runConfirmed deliberately stays as it is: this
+    // page load has already proved it is a real study session.
+    sessionId    = newSessionId();
+    segmentStart = Date.now();
+    wallClockMs  = 0;
+    activeMs     = 0;
+    pendingMs    = 0;
+    lastWall     = Date.now();
+    lastActive   = Date.now();
   }
-  // Tab visibility changes — pause both wall-clock and active time
+
+  // ──────────────────────────────── wiring ─────────────────────────────────
   document.addEventListener('visibilitychange', function(){
-    if(document.hidden){
-      pauseVisible();
-      pauseActive();
-    } else {
-      resumeVisible();
-      resumeActive();
-    }
+    if(document.hidden){ pauseVisible(); pauseActive(); }
+    else { resumeVisible(); resumeActive(); }
   });
-  // Activity events — use capture:true so events inside inputs still register.
-  // Includes pointer/drag-related events so that dragging items in Drag Study
-  // (which can go 30+ seconds between mousedown and mouseup) counts as activity.
+
   ['mousedown','mousemove','mouseup','keydown','keyup','input',
    'touchstart','touchmove','touchend','pointerdown','pointermove',
    'scroll','click','dragstart','dragover','drop'].forEach(function(ev){
@@ -64828,26 +64815,44 @@ function wardifyStartTracker(){
       else resetInactivity();
     }, {passive:true, capture:true});
   });
-  // Page unload
-  window.addEventListener('beforeunload', function(){
+
+  // pagehide fires both on a real close AND when a phone backgrounds the app.
+  // Flushing (rather than ending) means a backgrounded app resumes cleanly in
+  // a new segment instead of going dark for the rest of the page's life.
+  window.addEventListener('beforeunload', function(){ tick(); flushSegment('unload', MIN_ROW_MS); });
+  window.addEventListener('pagehide',     function(){
     tick();
-    sendSession('unload');
+    flushSegment('pagehide', MIN_ROW_MS);
+    // Stop the clock too: not every browser pairs pagehide with a
+    // visibilitychange, and an unpaused clock would count time spent
+    // backgrounded as study time.
+    pauseActive(); pauseVisible();
   });
-  window.addEventListener('pagehide', function(){
-    tick();
-    sendSession('pagehide');
+  window.addEventListener('pageshow',     function(){
+    // Restored from the back/forward cache — resume measuring.
+    lastWall = Date.now(); lastActive = Date.now();
+    isVisible = !document.hidden;
+    isActive = true;
+    pendingMs = 0;
+    resetInactivity();
   });
-  // Start inactivity timer
+
   resetInactivity();
-  // Flush any queued sessions from offline use
   setTimeout(flushRetryQueue, 3000);
-  // Midnight: end the session at midnight so open tabs don't bleed into the next day.
+
+  // Midnight: close the day's segment so an open tab doesn't bleed into the
+  // next day, then keep going and reschedule.
   (function scheduleMidnight(){
-    var now=new Date(); var midnight=new Date(now); midnight.setHours(24,0,0,0);
-    setTimeout(function(){ tick(); sendSession('midnight'); }, midnight-now);
+    var now = new Date();
+    var midnight = new Date(now); midnight.setHours(24,0,0,0);
+    setTimeout(function(){
+      tick();
+      flushSegment('midnight', MIN_ROW_MS);
+      scheduleMidnight();
+    }, midnight - now);
   })();
-  // Expose for manual triggers if needed
-  window.wardifySendSession = function(){ tick(); sendSession('manual'); };
+
+  window.wardifySendSession = function(){ tick(); flushSegment('manual', MIN_ROW_MS); };
 })();
 }
 // [duplicate wardifyLogScore block removed — primary definition lives near the top]
