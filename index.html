@@ -4511,7 +4511,8 @@ function KeywordQuiz({ onBack }) {
       picked:ans, correct, timedOut:isTimeout,
       correctItem:current.item
     }]);
-    if(correct) autoRef.current=setTimeout(()=>advance(),1800);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
     // On wrong/timeout, don't auto-advance — let user see & click Next
   }
   function advance(){
@@ -5548,9 +5549,30 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     return verses;
   }
   function buildChoicesForQ(allVerses,correct){
-    const others=allVerses.filter(v=>!(v.ch===correct.ch&&v.v===correct.v));
-    const shuffled=others.slice().sort(()=>Math.random()-.5).slice(0,3);
-    return [correct,...shuffled].sort(()=>Math.random()-.5);
+    // Options stay inside the answer's own chapter, so the question is a real
+    // discrimination within that chapter rather than an easy cross-chapter
+    // guess. Both directions use this same array.
+    const notCorrect=v=>!(v.ch===correct.ch&&v.v===correct.v);
+    const picked=[];
+    const take=list=>{
+      const sh=list.slice().sort(()=>Math.random()-.5);
+      for(let i=0;i<sh.length&&picked.length<3;i++){
+        const v=sh[i];
+        if(picked.some(p=>p.ch===v.ch&&p.v===v.v)) continue;
+        picked.push(v);
+      }
+    };
+    // 1. same chapter, within what the quizzer selected
+    take(allVerses.filter(v=>v.ch===correct.ch&&notCorrect(v)));
+    // 2. same chapter, rest of the book — keeps options same-chapter even when
+    //    the selection holds only a verse or two from it
+    if(picked.length<3){
+      const cd=CHAPTERS_DATA.find(c=>c.ch===correct.ch);
+      if(cd) take(cd.verses.filter(v=>v.v!==correct.v).map(v=>({ch:correct.ch,v:v.v,t:v.t})));
+    }
+    // 3. only for a chapter with fewer than four verses
+    if(picked.length<3) take(allVerses.filter(notCorrect));
+    return [correct,...picked].sort(()=>Math.random()-.5);
   }
   function startQuiz(){
     const verses=getVersePool();
@@ -5571,7 +5593,8 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     }
     setPicked(ans);
     setHistory(h=>[...h,{ch:current.ch,v:current.v,t:current.t,picked:ans,correct,timedOut:isTimeout}]);
-    if(correct) autoRef.current=setTimeout(advance,1600);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
   }
   function advance(){
     clearTimeout(autoRef.current);
@@ -8601,6 +8624,28 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
   // register as a timeout.
   const [timeLeft, setTimeLeft] = React.useState(20);
   const timerRef = React.useRef(null);
+  // Boxes in document order, so Enter can walk forward through them.
+  const boxRefs = React.useRef([]);
+  // Mirrors `vals` synchronously. lockIn() reads this rather than the render
+  // closure, so a timeout always grades the latest keystroke.
+  const valsRef = React.useRef([]);
+  function setBoxVal(i, v){
+    const n = valsRef.current.slice();
+    n[i] = v;
+    valsRef.current = n;
+    setVals(n);
+  }
+  function boxKeyDown(e, i){
+    if(e.key !== 'Enter' || e.shiftKey) return;   // Shift+Enter = newline
+    e.preventDefault();
+    const count = pool[qIdx] ? pool[qIdx].boxes.length : 0;
+    if(i < count - 1){
+      const el = boxRefs.current[i+1];
+      if(el){ el.focus(); if(el.select) el.select(); }
+    } else {
+      lockIn(false);                               // last box submits
+    }
+  }
 
   // Tags come from the WHOLE chapter so the in-quote state carried between
   // verses stays right; unique points come from the WHOLE material.
@@ -8675,7 +8720,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
     if(items.length<1) return;
     const shuffled = items.slice().sort(()=>Math.random()-.5);
     setPool(shuffled); setQIdx(0);
-    setVals(new Array(shuffled[0].boxes.length).fill(''));
+    valsRef.current = new Array(shuffled[0].boxes.length).fill('');
+    boxRefs.current = [];
+    setVals(valsRef.current);
     setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(shuffled[0].secs);
     setPhase('playing');
   }
@@ -8683,16 +8730,19 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
     if(locked) return;
     clearTimeout(timerRef.current);
     const cur = pool[qIdx];
-    const marks = cur.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect));
+    const cv = valsRef.current;
+    const marks = cur.boxes.map((bx,i)=>matchAnswer(cv[i]||'', bx.expect));
     setLocked(true); setWasTimeout(!!viaTimeout);
     setHistory(h=>[...h,{ ch:cur.ch, v:cur.v, boxes:cur.boxes.map(b=>({kind:b.kind,expect:b.expect})),
-      given:vals.slice(), marks, timedOut:!!viaTimeout }]);
+      given:cv.slice(), marks, timedOut:!!viaTimeout }]);
   }
   function advance(){
     const next = qIdx+1;
     if(next>=pool.length){ setPhase('results'); return; }
     setQIdx(next);
-    setVals(new Array(pool[next].boxes.length).fill(''));
+    valsRef.current = new Array(pool[next].boxes.length).fill('');
+    boxRefs.current = [];
+    setVals(valsRef.current);
     setLocked(false); setWasTimeout(false); setTimeLeft(pool[next].secs);
   }
   function restart(){
@@ -8904,7 +8954,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       if(bx.kind==='quote'){
         segs.push(
           <textarea key={'b'+i} value={vals[i]||''} disabled={locked} rows={2}
-            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            ref={el=>{ boxRefs.current[i]=el; }}
+            onChange={e=>setBoxVal(i, e.target.value)}
+            onKeyDown={e=>boxKeyDown(e,i)}
             placeholder="…the rest of the quote"
             style={{display:'block',width:'100%',boxSizing:'border-box',margin:'.45rem 0',
               fontFamily:"'Crimson Pro',serif",fontSize:'1rem',lineHeight:1.5,padding:'.4rem .6rem',
@@ -8913,8 +8965,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       } else {
         segs.push(
           <input key={'b'+i} value={vals[i]||''} disabled={locked}
-            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
-            onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); lockIn(false); } }}
+            ref={el=>{ boxRefs.current[i]=el; }}
+            onChange={e=>setBoxVal(i, e.target.value)}
+            onKeyDown={e=>boxKeyDown(e,i)}
             placeholder="speaker tag"
             style={{display:'inline-block',minWidth:'9rem',
               width:`${Math.max(9,Math.min(22,bx.expect.length*0.62))}rem`,
@@ -13390,7 +13443,8 @@ function KeywordQuiz({ onBack }) {
       picked:ans, correct, timedOut:isTimeout,
       correctItem:current.item
     }]);
-    if(correct) autoRef.current=setTimeout(()=>advance(),1800);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
     // On wrong/timeout, don't auto-advance — let user see & click Next
   }
   function advance(){
@@ -14412,9 +14466,30 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     return verses;
   }
   function buildChoicesForQ(allVerses,correct){
-    const others=allVerses.filter(v=>!(v.ch===correct.ch&&v.v===correct.v));
-    const shuffled=others.slice().sort(()=>Math.random()-.5).slice(0,3);
-    return [correct,...shuffled].sort(()=>Math.random()-.5);
+    // Options stay inside the answer's own chapter, so the question is a real
+    // discrimination within that chapter rather than an easy cross-chapter
+    // guess. Both directions use this same array.
+    const notCorrect=v=>!(v.ch===correct.ch&&v.v===correct.v);
+    const picked=[];
+    const take=list=>{
+      const sh=list.slice().sort(()=>Math.random()-.5);
+      for(let i=0;i<sh.length&&picked.length<3;i++){
+        const v=sh[i];
+        if(picked.some(p=>p.ch===v.ch&&p.v===v.v)) continue;
+        picked.push(v);
+      }
+    };
+    // 1. same chapter, within what the quizzer selected
+    take(allVerses.filter(v=>v.ch===correct.ch&&notCorrect(v)));
+    // 2. same chapter, rest of the book — keeps options same-chapter even when
+    //    the selection holds only a verse or two from it
+    if(picked.length<3){
+      const cd=CHAPTERS_DATA.find(c=>c.ch===correct.ch);
+      if(cd) take(cd.verses.filter(v=>v.v!==correct.v).map(v=>({ch:correct.ch,v:v.v,t:v.t})));
+    }
+    // 3. only for a chapter with fewer than four verses
+    if(picked.length<3) take(allVerses.filter(notCorrect));
+    return [correct,...picked].sort(()=>Math.random()-.5);
   }
   function startQuiz(){
     const verses=getVersePool();
@@ -14435,7 +14510,8 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     }
     setPicked(ans);
     setHistory(h=>[...h,{ch:current.ch,v:current.v,t:current.t,picked:ans,correct,timedOut:isTimeout}]);
-    if(correct) autoRef.current=setTimeout(advance,1600);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
   }
   function advance(){
     clearTimeout(autoRef.current);
@@ -17346,6 +17422,28 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
   // register as a timeout.
   const [timeLeft, setTimeLeft] = React.useState(20);
   const timerRef = React.useRef(null);
+  // Boxes in document order, so Enter can walk forward through them.
+  const boxRefs = React.useRef([]);
+  // Mirrors `vals` synchronously. lockIn() reads this rather than the render
+  // closure, so a timeout always grades the latest keystroke.
+  const valsRef = React.useRef([]);
+  function setBoxVal(i, v){
+    const n = valsRef.current.slice();
+    n[i] = v;
+    valsRef.current = n;
+    setVals(n);
+  }
+  function boxKeyDown(e, i){
+    if(e.key !== 'Enter' || e.shiftKey) return;   // Shift+Enter = newline
+    e.preventDefault();
+    const count = pool[qIdx] ? pool[qIdx].boxes.length : 0;
+    if(i < count - 1){
+      const el = boxRefs.current[i+1];
+      if(el){ el.focus(); if(el.select) el.select(); }
+    } else {
+      lockIn(false);                               // last box submits
+    }
+  }
 
   // Tags come from the WHOLE chapter so the in-quote state carried between
   // verses stays right; unique points come from the WHOLE material.
@@ -17420,7 +17518,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
     if(items.length<1) return;
     const shuffled = items.slice().sort(()=>Math.random()-.5);
     setPool(shuffled); setQIdx(0);
-    setVals(new Array(shuffled[0].boxes.length).fill(''));
+    valsRef.current = new Array(shuffled[0].boxes.length).fill('');
+    boxRefs.current = [];
+    setVals(valsRef.current);
     setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(shuffled[0].secs);
     setPhase('playing');
   }
@@ -17428,16 +17528,19 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
     if(locked) return;
     clearTimeout(timerRef.current);
     const cur = pool[qIdx];
-    const marks = cur.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect));
+    const cv = valsRef.current;
+    const marks = cur.boxes.map((bx,i)=>matchAnswer(cv[i]||'', bx.expect));
     setLocked(true); setWasTimeout(!!viaTimeout);
     setHistory(h=>[...h,{ ch:cur.ch, v:cur.v, boxes:cur.boxes.map(b=>({kind:b.kind,expect:b.expect})),
-      given:vals.slice(), marks, timedOut:!!viaTimeout }]);
+      given:cv.slice(), marks, timedOut:!!viaTimeout }]);
   }
   function advance(){
     const next = qIdx+1;
     if(next>=pool.length){ setPhase('results'); return; }
     setQIdx(next);
-    setVals(new Array(pool[next].boxes.length).fill(''));
+    valsRef.current = new Array(pool[next].boxes.length).fill('');
+    boxRefs.current = [];
+    setVals(valsRef.current);
     setLocked(false); setWasTimeout(false); setTimeLeft(pool[next].secs);
   }
   function restart(){
@@ -17649,7 +17752,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       if(bx.kind==='quote'){
         segs.push(
           <textarea key={'b'+i} value={vals[i]||''} disabled={locked} rows={2}
-            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            ref={el=>{ boxRefs.current[i]=el; }}
+            onChange={e=>setBoxVal(i, e.target.value)}
+            onKeyDown={e=>boxKeyDown(e,i)}
             placeholder="…the rest of the quote"
             style={{display:'block',width:'100%',boxSizing:'border-box',margin:'.45rem 0',
               fontFamily:"'Crimson Pro',serif",fontSize:'1rem',lineHeight:1.5,padding:'.4rem .6rem',
@@ -17658,8 +17763,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       } else {
         segs.push(
           <input key={'b'+i} value={vals[i]||''} disabled={locked}
-            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
-            onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); lockIn(false); } }}
+            ref={el=>{ boxRefs.current[i]=el; }}
+            onChange={e=>setBoxVal(i, e.target.value)}
+            onKeyDown={e=>boxKeyDown(e,i)}
             placeholder="speaker tag"
             style={{display:'inline-block',minWidth:'9rem',
               width:`${Math.max(9,Math.min(22,bx.expect.length*0.62))}rem`,
@@ -23111,7 +23217,8 @@ function KeywordQuiz({ onBack }) {
       picked:ans, correct, timedOut:isTimeout,
       correctItem:current.item
     }]);
-    if(correct) autoRef.current=setTimeout(()=>advance(),1800);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
     // On wrong/timeout, don't auto-advance — let user see & click Next
   }
   function advance(){
@@ -24182,9 +24289,30 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     return verses;
   }
   function buildChoicesForQ(allVerses,correct){
-    const others=allVerses.filter(v=>!(v.ch===correct.ch&&v.v===correct.v));
-    const shuffled=others.slice().sort(()=>Math.random()-.5).slice(0,3);
-    return [correct,...shuffled].sort(()=>Math.random()-.5);
+    // Options stay inside the answer's own chapter, so the question is a real
+    // discrimination within that chapter rather than an easy cross-chapter
+    // guess. Both directions use this same array.
+    const notCorrect=v=>!(v.ch===correct.ch&&v.v===correct.v);
+    const picked=[];
+    const take=list=>{
+      const sh=list.slice().sort(()=>Math.random()-.5);
+      for(let i=0;i<sh.length&&picked.length<3;i++){
+        const v=sh[i];
+        if(picked.some(p=>p.ch===v.ch&&p.v===v.v)) continue;
+        picked.push(v);
+      }
+    };
+    // 1. same chapter, within what the quizzer selected
+    take(allVerses.filter(v=>v.ch===correct.ch&&notCorrect(v)));
+    // 2. same chapter, rest of the book — keeps options same-chapter even when
+    //    the selection holds only a verse or two from it
+    if(picked.length<3){
+      const cd=CHAPTERS_DATA.find(c=>c.ch===correct.ch);
+      if(cd) take(cd.verses.filter(v=>v.v!==correct.v).map(v=>({ch:correct.ch,v:v.v,t:v.t})));
+    }
+    // 3. only for a chapter with fewer than four verses
+    if(picked.length<3) take(allVerses.filter(notCorrect));
+    return [correct,...picked].sort(()=>Math.random()-.5);
   }
   function startQuiz(){
     const verses=getVersePool();
@@ -24205,7 +24333,8 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     }
     setPicked(ans);
     setHistory(h=>[...h,{ch:current.ch,v:current.v,t:current.t,picked:ans,correct,timedOut:isTimeout}]);
-    if(correct) autoRef.current=setTimeout(advance,1600);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
   }
   function advance(){
     clearTimeout(autoRef.current);
@@ -27116,6 +27245,28 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
   // register as a timeout.
   const [timeLeft, setTimeLeft] = React.useState(20);
   const timerRef = React.useRef(null);
+  // Boxes in document order, so Enter can walk forward through them.
+  const boxRefs = React.useRef([]);
+  // Mirrors `vals` synchronously. lockIn() reads this rather than the render
+  // closure, so a timeout always grades the latest keystroke.
+  const valsRef = React.useRef([]);
+  function setBoxVal(i, v){
+    const n = valsRef.current.slice();
+    n[i] = v;
+    valsRef.current = n;
+    setVals(n);
+  }
+  function boxKeyDown(e, i){
+    if(e.key !== 'Enter' || e.shiftKey) return;   // Shift+Enter = newline
+    e.preventDefault();
+    const count = pool[qIdx] ? pool[qIdx].boxes.length : 0;
+    if(i < count - 1){
+      const el = boxRefs.current[i+1];
+      if(el){ el.focus(); if(el.select) el.select(); }
+    } else {
+      lockIn(false);                               // last box submits
+    }
+  }
 
   // Tags come from the WHOLE chapter so the in-quote state carried between
   // verses stays right; unique points come from the WHOLE material.
@@ -27190,7 +27341,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
     if(items.length<1) return;
     const shuffled = items.slice().sort(()=>Math.random()-.5);
     setPool(shuffled); setQIdx(0);
-    setVals(new Array(shuffled[0].boxes.length).fill(''));
+    valsRef.current = new Array(shuffled[0].boxes.length).fill('');
+    boxRefs.current = [];
+    setVals(valsRef.current);
     setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(shuffled[0].secs);
     setPhase('playing');
   }
@@ -27198,16 +27351,19 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
     if(locked) return;
     clearTimeout(timerRef.current);
     const cur = pool[qIdx];
-    const marks = cur.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect));
+    const cv = valsRef.current;
+    const marks = cur.boxes.map((bx,i)=>matchAnswer(cv[i]||'', bx.expect));
     setLocked(true); setWasTimeout(!!viaTimeout);
     setHistory(h=>[...h,{ ch:cur.ch, v:cur.v, boxes:cur.boxes.map(b=>({kind:b.kind,expect:b.expect})),
-      given:vals.slice(), marks, timedOut:!!viaTimeout }]);
+      given:cv.slice(), marks, timedOut:!!viaTimeout }]);
   }
   function advance(){
     const next = qIdx+1;
     if(next>=pool.length){ setPhase('results'); return; }
     setQIdx(next);
-    setVals(new Array(pool[next].boxes.length).fill(''));
+    valsRef.current = new Array(pool[next].boxes.length).fill('');
+    boxRefs.current = [];
+    setVals(valsRef.current);
     setLocked(false); setWasTimeout(false); setTimeLeft(pool[next].secs);
   }
   function restart(){
@@ -27419,7 +27575,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       if(bx.kind==='quote'){
         segs.push(
           <textarea key={'b'+i} value={vals[i]||''} disabled={locked} rows={2}
-            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            ref={el=>{ boxRefs.current[i]=el; }}
+            onChange={e=>setBoxVal(i, e.target.value)}
+            onKeyDown={e=>boxKeyDown(e,i)}
             placeholder="…the rest of the quote"
             style={{display:'block',width:'100%',boxSizing:'border-box',margin:'.45rem 0',
               fontFamily:"'Crimson Pro',serif",fontSize:'1rem',lineHeight:1.5,padding:'.4rem .6rem',
@@ -27428,8 +27586,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       } else {
         segs.push(
           <input key={'b'+i} value={vals[i]||''} disabled={locked}
-            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
-            onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); lockIn(false); } }}
+            ref={el=>{ boxRefs.current[i]=el; }}
+            onChange={e=>setBoxVal(i, e.target.value)}
+            onKeyDown={e=>boxKeyDown(e,i)}
             placeholder="speaker tag"
             style={{display:'inline-block',minWidth:'9rem',
               width:`${Math.max(9,Math.min(22,bx.expect.length*0.62))}rem`,
@@ -31117,7 +31276,8 @@ function KeywordQuiz({ onBack }) {
       picked:ans, correct, timedOut:isTimeout,
       correctItem:current.item
     }]);
-    if(correct) autoRef.current=setTimeout(()=>advance(),1800);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
     // On wrong/timeout, don't auto-advance — let user see & click Next
   }
   function advance(){
@@ -32147,9 +32307,30 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     return verses;
   }
   function buildChoicesForQ(allVerses,correct){
-    const others=allVerses.filter(v=>!(v.ch===correct.ch&&v.v===correct.v));
-    const shuffled=others.slice().sort(()=>Math.random()-.5).slice(0,3);
-    return [correct,...shuffled].sort(()=>Math.random()-.5);
+    // Options stay inside the answer's own chapter, so the question is a real
+    // discrimination within that chapter rather than an easy cross-chapter
+    // guess. Both directions use this same array.
+    const notCorrect=v=>!(v.ch===correct.ch&&v.v===correct.v);
+    const picked=[];
+    const take=list=>{
+      const sh=list.slice().sort(()=>Math.random()-.5);
+      for(let i=0;i<sh.length&&picked.length<3;i++){
+        const v=sh[i];
+        if(picked.some(p=>p.ch===v.ch&&p.v===v.v)) continue;
+        picked.push(v);
+      }
+    };
+    // 1. same chapter, within what the quizzer selected
+    take(allVerses.filter(v=>v.ch===correct.ch&&notCorrect(v)));
+    // 2. same chapter, rest of the book — keeps options same-chapter even when
+    //    the selection holds only a verse or two from it
+    if(picked.length<3){
+      const cd=CHAPTERS_DATA.find(c=>c.ch===correct.ch);
+      if(cd) take(cd.verses.filter(v=>v.v!==correct.v).map(v=>({ch:correct.ch,v:v.v,t:v.t})));
+    }
+    // 3. only for a chapter with fewer than four verses
+    if(picked.length<3) take(allVerses.filter(notCorrect));
+    return [correct,...picked].sort(()=>Math.random()-.5);
   }
   function startQuiz(){
     const verses=getVersePool();
@@ -32170,7 +32351,8 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     }
     setPicked(ans);
     setHistory(h=>[...h,{ch:current.ch,v:current.v,t:current.t,picked:ans,correct,timedOut:isTimeout}]);
-    if(correct) autoRef.current=setTimeout(advance,1600);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
   }
   function advance(){
     clearTimeout(autoRef.current);
@@ -35080,6 +35262,28 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
   // register as a timeout.
   const [timeLeft, setTimeLeft] = React.useState(20);
   const timerRef = React.useRef(null);
+  // Boxes in document order, so Enter can walk forward through them.
+  const boxRefs = React.useRef([]);
+  // Mirrors `vals` synchronously. lockIn() reads this rather than the render
+  // closure, so a timeout always grades the latest keystroke.
+  const valsRef = React.useRef([]);
+  function setBoxVal(i, v){
+    const n = valsRef.current.slice();
+    n[i] = v;
+    valsRef.current = n;
+    setVals(n);
+  }
+  function boxKeyDown(e, i){
+    if(e.key !== 'Enter' || e.shiftKey) return;   // Shift+Enter = newline
+    e.preventDefault();
+    const count = pool[qIdx] ? pool[qIdx].boxes.length : 0;
+    if(i < count - 1){
+      const el = boxRefs.current[i+1];
+      if(el){ el.focus(); if(el.select) el.select(); }
+    } else {
+      lockIn(false);                               // last box submits
+    }
+  }
 
   // Tags come from the WHOLE chapter so the in-quote state carried between
   // verses stays right; unique points come from the WHOLE material.
@@ -35154,7 +35358,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
     if(items.length<1) return;
     const shuffled = items.slice().sort(()=>Math.random()-.5);
     setPool(shuffled); setQIdx(0);
-    setVals(new Array(shuffled[0].boxes.length).fill(''));
+    valsRef.current = new Array(shuffled[0].boxes.length).fill('');
+    boxRefs.current = [];
+    setVals(valsRef.current);
     setLocked(false); setWasTimeout(false); setHistory([]); setTimeLeft(shuffled[0].secs);
     setPhase('playing');
   }
@@ -35162,16 +35368,19 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
     if(locked) return;
     clearTimeout(timerRef.current);
     const cur = pool[qIdx];
-    const marks = cur.boxes.map((bx,i)=>matchAnswer(vals[i]||'', bx.expect));
+    const cv = valsRef.current;
+    const marks = cur.boxes.map((bx,i)=>matchAnswer(cv[i]||'', bx.expect));
     setLocked(true); setWasTimeout(!!viaTimeout);
     setHistory(h=>[...h,{ ch:cur.ch, v:cur.v, boxes:cur.boxes.map(b=>({kind:b.kind,expect:b.expect})),
-      given:vals.slice(), marks, timedOut:!!viaTimeout }]);
+      given:cv.slice(), marks, timedOut:!!viaTimeout }]);
   }
   function advance(){
     const next = qIdx+1;
     if(next>=pool.length){ setPhase('results'); return; }
     setQIdx(next);
-    setVals(new Array(pool[next].boxes.length).fill(''));
+    valsRef.current = new Array(pool[next].boxes.length).fill('');
+    boxRefs.current = [];
+    setVals(valsRef.current);
     setLocked(false); setWasTimeout(false); setTimeLeft(pool[next].secs);
   }
   function restart(){
@@ -35383,7 +35592,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       if(bx.kind==='quote'){
         segs.push(
           <textarea key={'b'+i} value={vals[i]||''} disabled={locked} rows={2}
-            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
+            ref={el=>{ boxRefs.current[i]=el; }}
+            onChange={e=>setBoxVal(i, e.target.value)}
+            onKeyDown={e=>boxKeyDown(e,i)}
             placeholder="…the rest of the quote"
             style={{display:'block',width:'100%',boxSizing:'border-box',margin:'.45rem 0',
               fontFamily:"'Crimson Pro',serif",fontSize:'1rem',lineHeight:1.5,padding:'.4rem .6rem',
@@ -35392,8 +35603,9 @@ function SpeakerTagsPage({ onBack, initialCustomVerses }){
       } else {
         segs.push(
           <input key={'b'+i} value={vals[i]||''} disabled={locked}
-            onChange={e=>{ const n=vals.slice(); n[i]=e.target.value; setVals(n); }}
-            onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); lockIn(false); } }}
+            ref={el=>{ boxRefs.current[i]=el; }}
+            onChange={e=>setBoxVal(i, e.target.value)}
+            onKeyDown={e=>boxKeyDown(e,i)}
             placeholder="speaker tag"
             style={{display:'inline-block',minWidth:'9rem',
               width:`${Math.max(9,Math.min(22,bx.expect.length*0.62))}rem`,
@@ -39182,7 +39394,8 @@ function KeywordQuiz({ onBack }) {
       picked:ans, correct, timedOut:isTimeout,
       correctItem:current.item
     }]);
-    if(correct) autoRef.current=setTimeout(()=>advance(),1800);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
     // On wrong/timeout, don't auto-advance — let user see & click Next
   }
   function advance(){
@@ -40247,9 +40460,30 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     return verses;
   }
   function buildChoicesForQ(allVerses,correct){
-    const others=allVerses.filter(v=>!(v.ch===correct.ch&&v.v===correct.v));
-    const shuffled=others.slice().sort(()=>Math.random()-.5).slice(0,3);
-    return [correct,...shuffled].sort(()=>Math.random()-.5);
+    // Options stay inside the answer's own chapter, so the question is a real
+    // discrimination within that chapter rather than an easy cross-chapter
+    // guess. Both directions use this same array.
+    const notCorrect=v=>!(v.ch===correct.ch&&v.v===correct.v);
+    const picked=[];
+    const take=list=>{
+      const sh=list.slice().sort(()=>Math.random()-.5);
+      for(let i=0;i<sh.length&&picked.length<3;i++){
+        const v=sh[i];
+        if(picked.some(p=>p.ch===v.ch&&p.v===v.v)) continue;
+        picked.push(v);
+      }
+    };
+    // 1. same chapter, within what the quizzer selected
+    take(allVerses.filter(v=>v.ch===correct.ch&&notCorrect(v)));
+    // 2. same chapter, rest of the book — keeps options same-chapter even when
+    //    the selection holds only a verse or two from it
+    if(picked.length<3){
+      const cd=CHAPTERS_DATA.find(c=>c.ch===correct.ch);
+      if(cd) take(cd.verses.filter(v=>v.v!==correct.v).map(v=>({ch:correct.ch,v:v.v,t:v.t})));
+    }
+    // 3. only for a chapter with fewer than four verses
+    if(picked.length<3) take(allVerses.filter(notCorrect));
+    return [correct,...picked].sort(()=>Math.random()-.5);
   }
   function startQuiz(){
     const verses=getVersePool();
@@ -40270,7 +40504,8 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     }
     setPicked(ans);
     setHistory(h=>[...h,{ch:current.ch,v:current.v,t:current.t,picked:ans,correct,timedOut:isTimeout}]);
-    if(correct) autoRef.current=setTimeout(advance,1600);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
   }
   function advance(){
     clearTimeout(autoRef.current);
@@ -46072,7 +46307,8 @@ function KeywordQuiz({ onBack }) {
       picked:ans, correct, timedOut:isTimeout,
       correctItem:current.item
     }]);
-    if(correct) autoRef.current=setTimeout(()=>advance(),1800);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
     // On wrong/timeout, don't auto-advance — let user see & click Next
   }
   function advance(){
@@ -47109,9 +47345,30 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     return verses;
   }
   function buildChoicesForQ(allVerses,correct){
-    const others=allVerses.filter(v=>!(v.ch===correct.ch&&v.v===correct.v));
-    const shuffled=others.slice().sort(()=>Math.random()-.5).slice(0,3);
-    return [correct,...shuffled].sort(()=>Math.random()-.5);
+    // Options stay inside the answer's own chapter, so the question is a real
+    // discrimination within that chapter rather than an easy cross-chapter
+    // guess. Both directions use this same array.
+    const notCorrect=v=>!(v.ch===correct.ch&&v.v===correct.v);
+    const picked=[];
+    const take=list=>{
+      const sh=list.slice().sort(()=>Math.random()-.5);
+      for(let i=0;i<sh.length&&picked.length<3;i++){
+        const v=sh[i];
+        if(picked.some(p=>p.ch===v.ch&&p.v===v.v)) continue;
+        picked.push(v);
+      }
+    };
+    // 1. same chapter, within what the quizzer selected
+    take(allVerses.filter(v=>v.ch===correct.ch&&notCorrect(v)));
+    // 2. same chapter, rest of the book — keeps options same-chapter even when
+    //    the selection holds only a verse or two from it
+    if(picked.length<3){
+      const cd=CHAPTERS_DATA.find(c=>c.ch===correct.ch);
+      if(cd) take(cd.verses.filter(v=>v.v!==correct.v).map(v=>({ch:correct.ch,v:v.v,t:v.t})));
+    }
+    // 3. only for a chapter with fewer than four verses
+    if(picked.length<3) take(allVerses.filter(notCorrect));
+    return [correct,...picked].sort(()=>Math.random()-.5);
   }
   function startQuiz(){
     const verses=getVersePool();
@@ -47132,7 +47389,8 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     }
     setPicked(ans);
     setHistory(h=>[...h,{ch:current.ch,v:current.v,t:current.t,picked:ans,correct,timedOut:isTimeout}]);
-    if(correct) autoRef.current=setTimeout(advance,1600);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
   }
   function advance(){
     clearTimeout(autoRef.current);
@@ -52881,7 +53139,8 @@ function KeywordQuiz({ onBack }) {
       picked:ans, correct, timedOut:isTimeout,
       correctItem:current.item
     }]);
-    if(correct) autoRef.current=setTimeout(()=>advance(),1800);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
     // On wrong/timeout, don't auto-advance — let user see & click Next
   }
   function advance(){
@@ -53873,9 +54132,30 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     return verses;
   }
   function buildChoicesForQ(allVerses,correct){
-    const others=allVerses.filter(v=>!(v.ch===correct.ch&&v.v===correct.v));
-    const shuffled=others.slice().sort(()=>Math.random()-.5).slice(0,3);
-    return [correct,...shuffled].sort(()=>Math.random()-.5);
+    // Options stay inside the answer's own chapter, so the question is a real
+    // discrimination within that chapter rather than an easy cross-chapter
+    // guess. Both directions use this same array.
+    const notCorrect=v=>!(v.ch===correct.ch&&v.v===correct.v);
+    const picked=[];
+    const take=list=>{
+      const sh=list.slice().sort(()=>Math.random()-.5);
+      for(let i=0;i<sh.length&&picked.length<3;i++){
+        const v=sh[i];
+        if(picked.some(p=>p.ch===v.ch&&p.v===v.v)) continue;
+        picked.push(v);
+      }
+    };
+    // 1. same chapter, within what the quizzer selected
+    take(allVerses.filter(v=>v.ch===correct.ch&&notCorrect(v)));
+    // 2. same chapter, rest of the book — keeps options same-chapter even when
+    //    the selection holds only a verse or two from it
+    if(picked.length<3){
+      const cd=CHAPTERS_DATA.find(c=>c.ch===correct.ch);
+      if(cd) take(cd.verses.filter(v=>v.v!==correct.v).map(v=>({ch:correct.ch,v:v.v,t:v.t})));
+    }
+    // 3. only for a chapter with fewer than four verses
+    if(picked.length<3) take(allVerses.filter(notCorrect));
+    return [correct,...picked].sort(()=>Math.random()-.5);
   }
   function startQuiz(){
     const verses=getVersePool();
@@ -53896,7 +54176,8 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     }
     setPicked(ans);
     setHistory(h=>[...h,{ch:current.ch,v:current.v,t:current.t,picked:ans,correct,timedOut:isTimeout}]);
-    if(correct) autoRef.current=setTimeout(advance,1600);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
   }
   function advance(){
     clearTimeout(autoRef.current);
@@ -59682,7 +59963,8 @@ function KeywordQuiz({ onBack }) {
       picked:ans, correct, timedOut:isTimeout,
       correctItem:current.item
     }]);
-    if(correct) autoRef.current=setTimeout(()=>advance(),1800);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
     // On wrong/timeout, don't auto-advance — let user see & click Next
   }
   function advance(){
@@ -60724,9 +61006,30 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     return verses;
   }
   function buildChoicesForQ(allVerses,correct){
-    const others=allVerses.filter(v=>!(v.ch===correct.ch&&v.v===correct.v));
-    const shuffled=others.slice().sort(()=>Math.random()-.5).slice(0,3);
-    return [correct,...shuffled].sort(()=>Math.random()-.5);
+    // Options stay inside the answer's own chapter, so the question is a real
+    // discrimination within that chapter rather than an easy cross-chapter
+    // guess. Both directions use this same array.
+    const notCorrect=v=>!(v.ch===correct.ch&&v.v===correct.v);
+    const picked=[];
+    const take=list=>{
+      const sh=list.slice().sort(()=>Math.random()-.5);
+      for(let i=0;i<sh.length&&picked.length<3;i++){
+        const v=sh[i];
+        if(picked.some(p=>p.ch===v.ch&&p.v===v.v)) continue;
+        picked.push(v);
+      }
+    };
+    // 1. same chapter, within what the quizzer selected
+    take(allVerses.filter(v=>v.ch===correct.ch&&notCorrect(v)));
+    // 2. same chapter, rest of the book — keeps options same-chapter even when
+    //    the selection holds only a verse or two from it
+    if(picked.length<3){
+      const cd=CHAPTERS_DATA.find(c=>c.ch===correct.ch);
+      if(cd) take(cd.verses.filter(v=>v.v!==correct.v).map(v=>({ch:correct.ch,v:v.v,t:v.t})));
+    }
+    // 3. only for a chapter with fewer than four verses
+    if(picked.length<3) take(allVerses.filter(notCorrect));
+    return [correct,...picked].sort(()=>Math.random()-.5);
   }
   function startQuiz(){
     const verses=getVersePool();
@@ -60747,7 +61050,8 @@ function RefMatchPage({ onBack, initialCustomVerses }) {
     }
     setPicked(ans);
     setHistory(h=>[...h,{ch:current.ch,v:current.v,t:current.t,picked:ans,correct,timedOut:isTimeout}]);
-    if(correct) autoRef.current=setTimeout(advance,1600);
+    // No auto-advance on a correct answer either — the Next button is
+    // already on screen, so you can pause and review before moving on.
   }
   function advance(){
     clearTimeout(autoRef.current);
@@ -64413,8 +64717,11 @@ function wardifyStartTracker(){
   function resetInactivity(){
     clearTimeout(inactivityTimer);
     inactivityTimer = setTimeout(function(){
+      // Idle PAUSES the clock, it does not end the session. Ending it here
+      // set sent=true and cleared the tick interval, so everything after the
+      // first 30s pause went unrecorded. The next keystroke resumes via
+      // resumeActive(); the session closes on unload/pagehide/midnight.
       pauseActive();
-      sendSession('inactivity');
     }, INACTIVITY_MS);
   }
   function sendPayload(payload, isRetry){
